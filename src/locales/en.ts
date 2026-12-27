@@ -307,7 +307,7 @@ export const EN = {
   tipCustomProxyDisabled: "Set a Custom Proxy URL in Settings first to enable proxy throughput testing.",
   tipWifiCheckTitle: "Wi-Fi Link Diagnostic",
   tipWifiCheckBody:
-    "Reads PC & router per-chain RSSI, TX/RX asymmetry, antenna chain spread, neighbor channel scan, 24h Windows WLAN drops, and 20x GW ping.",
+    "Reads PC & router per-chain RSSI, TX/RX asymmetry, antenna chain spread, neighbor channel scan, 24h OS WLAN drops, and 20x GW ping.",
   tipAimModeTitle: "Live Signal Aim Mode",
   tipAimModeBody: "Real-time alignment meter (1.5s–2s polling) with Peak Hold for positioning your modem, PC antenna, or USB-tethered phone.",
   tipBandSweepTitle: "Autonomous Band & CA Sweep",
@@ -417,7 +417,7 @@ export const EN = {
   tipColChTitle: "Wi-Fi Channel",
   tipColChBody: "Active 2.4 GHz or 5 GHz channel on your PC Wi-Fi adapter during the check.",
   tipColRxTxTitle: "PC Wi-Fi Link Rates (RX / TX)",
-  tipColRxTxBody: "Negotiated PHY receive/transmit rates (Mbps) reported by Windows netsh.",
+  tipColRxTxBody: "Negotiated PHY receive/transmit rates (Mbps) reported by the OS (netsh / iw).",
   tipColPcRssiTitle: "PC-Side Wi-Fi RSSI",
   tipColPcRssiBody: "Signal strength (dBm) your PC adapter receives from the router.",
   tipColGwJitTitle: "Gateway Jitter (ms)",
@@ -454,8 +454,8 @@ export const EN = {
   tipColUtilTitle: "2.4 GHz Channel Utilization",
   tipColUtilBody:
     "QBSS airtime busy percentage advertised by the AP beacon (0–100%). High utilization causes Wi-Fi jitter even with strong RSSI.",
-  tipColDropsTitle: "Windows WLAN Drops (24h)",
-  tipColDropsBody: "Count of Windows WLAN-AutoConfig disconnect events (Event ID 8003) recorded in the last 24 hours.",
+  tipColDropsTitle: "OS WLAN Drops (24h)",
+  tipColDropsBody: "Count of Wi-Fi disconnect events in the last 24 hours (Windows Event ID 8003 / Linux wpa_supplicant).",
   tipColPerChainTitle: "Router Per-Chain RSSI",
   tipColPerChainBody: "Individual signal strength (dBm) received on each physical MIMO antenna chain of the MT6890.",
   tipColDlUlTitle: "Wi-Fi PHY Rates (DL / UL)",

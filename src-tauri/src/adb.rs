@@ -267,8 +267,13 @@ pub async fn enable_usb_tether<F>(emit: F, cancel: &CancellationToken) -> Result
 where
     F: Fn(String) + Send + Sync,
 {
-    let adb = find_adb_path()
-        .ok_or_else(|| "ADB not found (searched PATH and C:\\platform-tools\\adb.exe)".to_string())?;
+    let adb = find_adb_path().ok_or_else(|| {
+        if cfg!(windows) {
+            "ADB not found (searched PATH and C:\\platform-tools\\adb.exe)".to_string()
+        } else {
+            "ADB not found in PATH (install android-tools-adb / platform-tools)".to_string()
+        }
+    })?;
     let ph = query_adb_phone_info().await;
     if !ph.connected {
         return Err(ph

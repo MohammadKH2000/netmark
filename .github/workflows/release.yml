@@ -54,6 +54,7 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
       - run: pnpm run typecheck
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings -W clippy::all
       - run: cargo test --manifest-path src-tauri/Cargo.toml --lib
       - name: Build Tauri application
         env:

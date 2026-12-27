@@ -2234,6 +2234,40 @@ mod tests {
     }
 
     #[test]
+    fn linux_iw_nmcli_and_journal_parsing() {
+        let link = "Connected to e8:78:29:10:02:89 (on wlo1)\n\tSSID: HomeNet\n\tfreq: 2462.0\n\tsignal: -74 dBm\n\trx bitrate: 28.9 MBit/s MCS 9 short GI\n\ttx bitrate: 57.8 MBit/s MCS 3 short GI\n";
+        let info = "Interface wlo1\n\taddr 24:77:03:c9:c8:74\n\tchannel 11 (2462 MHz), width: 20 MHz\n";
+        let wf = platform::parse_iw_link_and_info("wlo1", link, info, "", "iwlwifi");
+        assert!(wf.connected);
+        assert_eq!(wf.bssid, "e8:78:29:10:02:89");
+        assert_eq!(wf.mac, "24:77:03:c9:c8:74");
+        assert_eq!(wf.channel, Some(11));
+        assert_eq!(wf.band, "2.4 GHz");
+        assert_eq!(wf.rssi_dbm, Some(-74));
+        assert_eq!(wf.rx_rate_mbps, Some(28.9));
+        assert_eq!(wf.tx_rate_mbps, Some(57.8));
+        assert_eq!(wf.radio_type, "802.11n");
+
+        let nm = "*:E8\\:78\\:29\\:10\\:02\\:89:HomeNet:11:2462 MHz:260 Mbit/s:50\n :AA\\:BB\\:CC\\:DD\\:EE\\:FF:Neighbor1:6:2437 MHz:130 Mbit/s:62\n";
+        let iw_dump = "BSS e8:78:29:10:02:89(on wlo1) -- associated\n\tfreq: 2462.0\n\tsignal: -71.00 dBm\n\tSSID: HomeNet\n\tDS Parameter set: channel 11\n\t\t * channel utilization: 51/255\n";
+        let merged = platform::merge_wifi_neighbors(
+            platform::parse_nmcli_wifi_list(nm),
+            platform::parse_iw_scan_dump(iw_dump),
+        );
+        let scan = platform::build_wifi_scan_result(merged, "e8:78:29:10:02:89", Some(11));
+        assert!(scan.scan_available);
+        assert_eq!(scan.neighbor_bssids, 1);
+        assert_eq!(scan.active_ch_util_pct, Some(20));
+
+        let j = "2026-12-27T17:39:03+03:30 host wpa_supplicant[953]: wlo1: CTRL-EVENT-CONNECTED - Connection to e8:78:29:10:02:89 completed\n2026-12-27T17:39:48+03:30 host wpa_supplicant[953]: wlo1: CTRL-EVENT-DISCONNECTED bssid=e8:78:29:10:02:89 reason=4 locally_generated=1\n";
+        let ev = platform::parse_linux_wlan_journal(j);
+        assert_eq!(ev.conn, 1);
+        assert_eq!(ev.disc, 1);
+        assert_eq!(ev.recent.len(), 1);
+        assert!(ev.recent[0].reason.contains("inactivity"));
+    }
+
+    #[test]
     fn atomic_write_overwrites_cleanly() {
         let tmp_dir = std::env::temp_dir().join(format!("mc_atomic_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_dir);
