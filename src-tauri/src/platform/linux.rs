@@ -392,9 +392,11 @@ async fn get_wifi_interface_info_for(iface: &str) -> WifiInterfaceInfo {
     let desc = read_iface_driver(iface);
 
     if let Some(iw) = find_bin("iw", &["/usr/sbin", "/sbin", "/usr/bin"]) {
+        let link_args = ["dev", iface, "link"];
+        let info_args = ["dev", iface, "info"];
         let (link_opt, info_opt) = tokio::join!(
-            run_cmd_timeout(&iw, &["dev", iface, "link"], 4),
-            run_cmd_timeout(&iw, &["dev", iface, "info"], 4),
+            run_cmd_timeout(&iw, &link_args, 4),
+            run_cmd_timeout(&iw, &info_args, 4),
         );
         if let Some(link_out) = link_opt {
             let parsed = parse_iw_link_and_info(iface, &link_out, info_opt.as_deref().unwrap_or(""), &mac, &desc);
