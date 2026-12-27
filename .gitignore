@@ -1,0 +1,26 @@
+# Local user state, credentials, backups, and logs (never commit)
+secrets.json
+settings.json
+baseline_modem_backup.json
+runs_history.csv
+runs_history.json
+runs_history.jsonl
+benchmark_results.csv
+benchmark_results.json
+*.log
+*.tmp
+
+# Tauri / Rust / Node build outputs & local portable binaries
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+*.pdb
+ModemControl.exe
+modem-control.exe
+jointelly-mt6890-control.exe
+WebView2Loader.dll
+
+# OS / Editor
+.DS_Store
+Thumbs.db
