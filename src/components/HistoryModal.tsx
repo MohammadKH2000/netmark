@@ -1,17 +1,23 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { X, RefreshCw, Copy, Search, ArrowUp, ArrowDown, ArrowUpDown, Eraser } from "lucide-react";
-import type { HistoryPayload } from "../types";
+import { X, RefreshCw, Copy, Search, ArrowUp, ArrowDown, ArrowUpDown, Eraser, Share2, Check } from "lucide-react";
+import type { HistoryPayload, LagIncident } from "../types";
 import { useI18n } from "../i18n";
 import { BidiText } from "../utils/bidi";
 import { Tip, getUiZoom } from "./Tooltip";
+import { IncidentsPanel } from "./IncidentsPanel";
 
 interface Props {
   data: HistoryPayload | null;
+  incidents?: LagIncident[];
   loading?: boolean;
   secondaryLabel: string;
+  inline?: boolean;
   onRefresh: () => void;
-  onClose: () => void;
+  onClearIncidents?: () => void;
+  onShareReport?: () => void;
+  shareCopied?: boolean;
+  onClose?: () => void;
 }
 
 type Rec = Record<string, unknown>;
@@ -97,9 +103,20 @@ interface ColDef {
   ltr?: boolean;
 }
 
-export function HistoryModal({ data, loading, secondaryLabel, onRefresh, onClose }: Props) {
+export function HistoryModal({
+  data,
+  incidents = [],
+  loading,
+  secondaryLabel,
+  inline = false,
+  onRefresh,
+  onClearIncidents,
+  onShareReport,
+  shareCopied = false,
+  onClose,
+}: Props) {
   const { t } = useI18n();
-  const [view, setView] = useState<0 | 1 | 2>(0);
+  const [view, setView] = useState<0 | 1 | 2 | 3>(0);
   const [search, setSearch] = useState("");
   const [sortKey, setSortKey] = useState<string>("timestamp");
   const [sortDir, setSortDir] = useState<SortDir>("desc");
@@ -178,7 +195,7 @@ export function HistoryModal({ data, loading, secondaryLabel, onRefresh, onClose
   const rawRows = useMemo<(Rec & { __id: string })[]>(() => {
     const bench = data?.benchmarks ?? [];
     const wifi = data?.wifi_checks ?? [];
-    const list = view === 1 ? wifi : view === 0 ? bench : [...bench, ...wifi];
+    const list = view === 1 ? wifi : view === 0 ? bench : view === 3 ? [] : [...bench, ...wifi];
     return list.map((r, i) => ({
       ...r,
       __id: `${String(r.timestamp ?? "")}|${String(r.label ?? "")}|${i}`,
@@ -700,71 +717,91 @@ export function HistoryModal({ data, loading, secondaryLabel, onRefresh, onClose
     return () => window.removeEventListener("keydown", onKey);
   }, [selected.length, copySelected]);
 
-  return (
-    <div
-      style={{ backgroundColor: "var(--backdrop)" }}
-      className="fixed inset-0 z-50 flex items-center justify-center backdrop-blur-sm p-5"
-      onClick={onClose}
-    >
+  const panelContent = (
       <div
-        role="dialog"
-        aria-modal="true"
+        role={inline ? undefined : "dialog"}
+        aria-modal={inline ? undefined : true}
         aria-label={t("historyTitle")}
-        className="animate-modal-in glass-card flex h-[82vh] w-full max-w-[1280px] flex-col rounded-2xl overflow-hidden border border-[var(--border)]"
-        onClick={(e) => e.stopPropagation()}
+        className={
+          inline
+            ? "glass-card flex flex-1 min-h-0 w-full flex-col rounded-xl overflow-hidden border border-[var(--border)]"
+            : "animate-modal-in glass-card flex h-[82vh] w-full max-w-[1280px] flex-col rounded-2xl overflow-hidden border border-[var(--border)]"
+        }
+        onClick={(e) => {
+          if (!inline) e.stopPropagation();
+        }}
       >
-        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--border-subtle)] px-4 py-3 bg-[var(--bg-modal-bar)]">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--border-subtle)] px-4 py-2.5 bg-[var(--bg-modal-bar)] shrink-0">
           <div className="flex flex-wrap items-center gap-2.5">
-            <h2 className="text-[14px] font-semibold text-[var(--text-strong)] whitespace-nowrap">{t("historyTitle")}</h2>
+            <h2 className="text-[13.5px] font-semibold text-[var(--text-strong)] whitespace-nowrap">{t("historyTitle")}</h2>
             <Tip title={t("tipHistoryTabsTitle")} body={t("tipHistoryTabsBody")}>
               <div className="flex rounded-lg border border-[var(--border)] bg-[var(--bg-input)] p-0.5 text-[11px] font-medium">
-                {[t("tabBenchmarks"), t("tabWifiChecks"), t("tabAll")].map((lbl, idx) => (
+                {[
+                  { id: 0 as const, lbl: t("tabBenchmarks") },
+                  { id: 1 as const, lbl: t("tabWifiChecks") },
+                  { id: 3 as const, lbl: `${t("tabIncidents")}${incidents.length > 0 ? ` (${incidents.length})` : ""}` },
+                  { id: 2 as const, lbl: t("tabAll") },
+                ].map((tab) => (
                   <button
-                    key={lbl}
+                    key={tab.id}
                     type="button"
                     onClick={() => {
-                      setView(idx as 0 | 1 | 2);
+                      setView(tab.id);
                       setSelected([]);
                       setSortKey("timestamp");
                       setSortDir("desc");
                     }}
                     className={`rounded-md px-2.5 py-1 transition-colors cursor-pointer whitespace-nowrap ${
-                      view === idx ? "bg-[#1f6feb] text-white" : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      view === tab.id ? "bg-[#1f6feb] text-white" : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                     }`}
                   >
-                    {lbl}
+                    {tab.lbl}
                   </button>
                 ))}
               </div>
             </Tip>
-            <Tip title={t("tipHistoryFilterTitle")} body={t("tipHistoryFilterBody")}>
-              <div className="relative">
-                <Search className="pointer-events-none absolute start-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-dim)]" />
-                <input
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder={t("filterPlaceholder")}
-                  className="w-52 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] ps-8 pe-7 py-1 text-[12px] text-[var(--text-primary)] placeholder-[var(--text-faint)] outline-none focus:border-[#388bfd]"
-                />
-                {search && (
-                  <button
-                    type="button"
-                    onClick={() => setSearch("")}
-                    aria-label="Clear search"
-                    className="absolute end-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--text-dim)] hover:text-[var(--text-primary)] cursor-pointer"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                )}
-              </div>
-            </Tip>
-            <span dir="ltr" className="text-[11px] text-[var(--text-dim)] font-mono-num whitespace-nowrap">
-              {totalFiltered > rows.length ? `${rows.length} / ${totalFiltered}` : `${rows.length}`}
-            </span>
+            {view !== 3 && (
+              <>
+                <Tip title={t("tipHistoryFilterTitle")} body={t("tipHistoryFilterBody")}>
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute start-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-dim)]" />
+                    <input
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                      placeholder={t("filterPlaceholder")}
+                      className="w-48 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] ps-8 pe-7 py-1 text-[11.5px] text-[var(--text-primary)] placeholder-[var(--text-faint)] outline-none focus:border-[#388bfd]"
+                    />
+                    {search && (
+                      <button
+                        type="button"
+                        onClick={() => setSearch("")}
+                        aria-label="Clear search"
+                        className="absolute end-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--text-dim)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                </Tip>
+                <span dir="ltr" className="text-[11px] text-[var(--text-dim)] font-mono-num whitespace-nowrap">
+                  {totalFiltered > rows.length ? `${rows.length} / ${totalFiltered}` : `${rows.length}`}
+                </span>
+              </>
+            )}
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            {selected.length > 0 && (
+            {onShareReport && (
+              <button
+                type="button"
+                onClick={onShareReport}
+                className="flex items-center gap-1.5 rounded-lg border border-[#388bfd]/40 bg-[#1f6feb]/15 px-2.5 py-1 text-[11px] font-semibold text-[var(--text-accent)] hover:bg-[#1f6feb]/25 cursor-pointer"
+              >
+                {shareCopied ? <Check className="h-3 w-3 text-[var(--text-success)]" /> : <Share2 className="h-3 w-3" />}
+                {shareCopied ? t("reportCopied") : t("shareReport")}
+              </button>
+            )}
+            {view !== 3 && selected.length > 0 && (
               <button
                 type="button"
                 onClick={() => setSelected([])}
@@ -774,25 +811,27 @@ export function HistoryModal({ data, loading, secondaryLabel, onRefresh, onClose
                 {t("clearSelection")}
               </button>
             )}
-            <Tip title={t("tipHistoryCopyTitle")} body={t("tipHistoryCopyBody")} shortcut="Ctrl+C">
-              <button
-                type="button"
-                disabled={rows.length === 0}
-                onClick={copySelected}
-                className="flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-chip)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-chip-hover)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-              >
-                <Copy className="h-3 w-3" />
-                {copied ? (
-                  t("copied")
-                ) : selected.length > 0 ? (
-                  <>
-                    {t("copy")} (<bdi dir="ltr">{selected.length}</bdi>)
-                  </>
-                ) : (
-                  <BidiText text={t("copyTsv")} />
-                )}
-              </button>
-            </Tip>
+            {view !== 3 && (
+              <Tip title={t("tipHistoryCopyTitle")} body={t("tipHistoryCopyBody")} shortcut="Ctrl+C">
+                <button
+                  type="button"
+                  disabled={rows.length === 0}
+                  onClick={copySelected}
+                  className="flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-chip)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-chip-hover)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <Copy className="h-3 w-3" />
+                  {copied ? (
+                    t("copied")
+                  ) : selected.length > 0 ? (
+                    <>
+                      {t("copy")} (<bdi dir="ltr">{selected.length}</bdi>)
+                    </>
+                  ) : (
+                    <BidiText text={t("copyTsv")} />
+                  )}
+                </button>
+              </Tip>
+            )}
             <Tip title={t("tipHistoryRefreshTitle")} body={t("tipHistoryRefreshBody")}>
               <button
                 type="button"
@@ -804,18 +843,24 @@ export function HistoryModal({ data, loading, secondaryLabel, onRefresh, onClose
                 {t("refresh")}
               </button>
             </Tip>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label={t("close")}
-              className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-chip-hover)] hover:text-[var(--text-strong)] cursor-pointer"
-            >
-              <X className="h-4 w-4" />
-            </button>
+            {!inline && onClose && (
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label={t("close")}
+                className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-chip-hover)] hover:text-[var(--text-strong)] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            )}
           </div>
         </div>
 
-        <div className="flex-1 overflow-auto bg-[var(--bg-app)]" onScroll={clearRowTip} onMouseLeave={clearRowTip}>
+        {view === 3 ? (
+          <IncidentsPanel incidents={incidents} onClear={onClearIncidents ?? (() => {})} />
+        ) : (
+          <>
+            <div className="flex-1 overflow-auto bg-[var(--bg-app)]" onScroll={clearRowTip} onMouseLeave={clearRowTip}>
           <table className="w-full border-collapse text-start text-[11px]">
             <thead className="sticky top-0 z-10 bg-[var(--bg-table-head)] border-b border-[var(--border)]">
               <tr>
@@ -936,47 +981,70 @@ export function HistoryModal({ data, loading, secondaryLabel, onRefresh, onClose
           </table>
         </div>
 
-        <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-modal-bar)] px-4 py-2 text-[11px] text-[var(--text-muted)]">
-          {diffItems ? (
-            <div dir="ltr" className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono-num">
-              <span className="text-[var(--text-primary)]">
-                <strong>{diffItems.tb}</strong> vs <strong>{diffItems.ta}</strong>:
-              </span>
-              {diffItems.items.map((it) => (
-                <span key={it.lbl}>
-                  {it.lbl}{" "}
-                  <strong style={{ color: it.color }}>{it.text}</strong>
+            <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-modal-bar)] px-4 py-2 text-[11px] text-[var(--text-muted)] shrink-0">
+              {diffItems ? (
+                <div dir="ltr" className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono-num">
+                  <span className="text-[var(--text-primary)]">
+                    <strong>{diffItems.tb}</strong> vs <strong>{diffItems.ta}</strong>:
+                  </span>
+                  {diffItems.items.map((it) => (
+                    <span key={it.lbl}>
+                      {it.lbl}{" "}
+                      <strong style={{ color: it.color }}>{it.text}</strong>
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <span>
+                  <BidiText text={t("compareHint")} />
                 </span>
-              ))}
+              )}
             </div>
-          ) : (
-            <span>
-              <BidiText text={t("compareHint")} />
-            </span>
-          )}
-        </div>
-      </div>
-      {rowTip &&
-        createPortal(
-          <div
-            ref={rowTipRef}
-            role="tooltip"
-            dir="ltr"
-            style={{
-              left: `${rowTipPos.left}px`,
-              top: `${rowTipPos.top}px`,
-              visibility: rowTipPos.ready ? "visible" : "hidden",
-              boxShadow: "var(--popover-shadow)",
-            }}
-            className="animate-tip-in pointer-events-none fixed z-[100] w-max max-w-[min(350px,calc(100vw-20px))] rounded-xl border border-[var(--border-tip)] bg-[var(--bg-tip)] px-3 py-2 text-left backdrop-blur-md"
-          >
-            <div className="mb-1 text-[11px] font-semibold text-[var(--text-strong)] truncate">{rowTip.title}</div>
-            <div className="font-mono-num text-[10px] leading-[1.45] text-[var(--text-accent)] whitespace-pre-line">
-              {rowTip.detail}
-            </div>
-          </div>,
-          document.body,
+          </>
         )}
+      </div>
+  );
+
+  const tooltipPortal =
+    rowTip &&
+    createPortal(
+      <div
+        ref={rowTipRef}
+        role="tooltip"
+        dir="ltr"
+        style={{
+          left: `${rowTipPos.left}px`,
+          top: `${rowTipPos.top}px`,
+          visibility: rowTipPos.ready ? "visible" : "hidden",
+          boxShadow: "var(--popover-shadow)",
+        }}
+        className="animate-tip-in pointer-events-none fixed z-[100] w-max max-w-[min(350px,calc(100vw-20px))] rounded-xl border border-[var(--border-tip)] bg-[var(--bg-tip)] px-3 py-2 text-left backdrop-blur-md"
+      >
+        <div className="mb-1 text-[11px] font-semibold text-[var(--text-strong)] truncate">{rowTip.title}</div>
+        <div className="font-mono-num text-[10px] leading-[1.45] text-[var(--text-accent)] whitespace-pre-line">
+          {rowTip.detail}
+        </div>
+      </div>,
+      document.body,
+    );
+
+  if (inline) {
+    return (
+      <>
+        {panelContent}
+        {tooltipPortal}
+      </>
+    );
+  }
+
+  return (
+    <div
+      style={{ backgroundColor: "var(--backdrop)" }}
+      className="fixed inset-0 z-50 flex items-center justify-center backdrop-blur-sm p-5"
+      onClick={onClose}
+    >
+      {panelContent}
+      {tooltipPortal}
     </div>
   );
 }

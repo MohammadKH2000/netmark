@@ -1,6 +1,6 @@
 ---
 name: Bug Report
-about: Report a reproducible bug in Jointelly MT6890 Control
+about: Report a reproducible bug in NetMark
 title: "[Bug] "
 labels: bug
 ---
@@ -20,6 +20,7 @@ labels: bug
 - **Expected:**
 - **Actual:**
 
-### Live Output Log (Redact private IPs/credentials)
+### Sanitized Share Report or Activity Log
+> Use the **Copy Share Report** button in **Overview** or **History** — it automatically removes IPs, MACs, Wi-Fi names, and credentials.
 ```text
 ```

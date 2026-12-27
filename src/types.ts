@@ -1,8 +1,151 @@
 export type Locale = "en" | "fa" | "ar" | "zh" | "ru";
 export type ThemeMode = "system" | "dark" | "light";
 export type FontSizeMode = "small" | "default" | "large";
+export type AppTab = "overview" | "wifi" | "history" | "modem";
 export type TelemetryCardId = "cellular" | "mode_lock" | "pc_link" | "modem_wifi";
 export type SectionCardId = "telemetry" | "live_ping" | "bands" | "controls" | "log";
+export type ModemDriverKind = "jointelly_mt6890" | "zlt_x28" | "generic_router";
+
+export interface DriverCapabilities {
+  cellular_rf: boolean;
+  band_lock: boolean;
+  wifi_controls: boolean;
+  router_clients: boolean;
+  web_ui: boolean;
+  implemented: boolean;
+}
+
+export interface DriverMeta {
+  kind: ModemDriverKind;
+  label: string;
+  capabilities: DriverCapabilities;
+}
+
+export interface ModemProfilePublic {
+  id: string;
+  name: string;
+  driver: ModemDriverKind;
+  driver_label: string;
+  host: string;
+  username: string;
+  has_password: boolean;
+  proxy_url: string;
+  enabled: boolean;
+}
+
+export interface ModemProfileInput {
+  id?: string | null;
+  name: string;
+  driver: ModemDriverKind;
+  host: string;
+  username: string;
+  password?: string | null;
+  clear_password?: boolean;
+  proxy_url: string;
+}
+
+export interface DiagnosticVerdict {
+  id: string;
+  severity: "good" | "warn" | "bad" | "info" | string;
+  params: Record<string, string>;
+}
+
+export interface ChannelBucket {
+  channel: number;
+  band: string;
+  ap_count: number;
+  overlap_pressure: number;
+  peak_signal_pct: number | null;
+  max_util_pct: number | null;
+  is_current: boolean;
+  is_recommended: boolean;
+  is_primary_2g: boolean;
+}
+
+export interface ChannelMapData {
+  band_2g: ChannelBucket[];
+  band_5g: ChannelBucket[];
+  current_channel: number | null;
+  current_band: string;
+  recommended_2g: number[];
+  recommended_5g: number[];
+  scan_available: boolean;
+  active_util_pct: number | null;
+  neighbor_count: number;
+}
+
+export interface WifiInterfaceInfo {
+  connected: boolean;
+  name: string;
+  description: string;
+  mac: string;
+  ssid: string;
+  bssid: string;
+  band: string;
+  channel: number | null;
+  radio_type: string;
+  rx_rate_mbps: number | null;
+  tx_rate_mbps: number | null;
+  signal_pct: number | null;
+  rssi_dbm: number | null;
+}
+
+export interface WifiScanOnlyResult {
+  timestamp: string;
+  interface: WifiInterfaceInfo;
+  channel_map: ChannelMapData;
+  verdicts: DiagnosticVerdict[];
+}
+
+export interface PingStats {
+  sent: number;
+  received: number;
+  loss_pct: number;
+  min_ms: number | null;
+  avg_ms: number | null;
+  p95_ms: number | null;
+  max_ms: number | null;
+  jitter_ms: number | null;
+}
+
+export interface WifiCheckResultEvent {
+  timestamp: string;
+  interface: WifiInterfaceInfo;
+  channel_map: ChannelMapData;
+  gw_ping: PingStats;
+  drops_24h: number;
+  fail_24h: number;
+  router_rssi_avg_dbm: number | null;
+  asym_db: number | null;
+  chain_spread_db: number | null;
+  verdicts: DiagnosticVerdict[];
+}
+
+export interface QuickTestResultEvent {
+  timestamp: string;
+  note: string;
+  dl_mbps: number;
+  ul_mbps: number;
+  gw_avg_ms: number | null;
+  wan_avg_ms: number | null;
+  dl_bloat_ms: number | null;
+  ul_bloat_ms: number | null;
+  bloat_grade: string;
+  verdicts: DiagnosticVerdict[];
+}
+
+export interface LagIncident {
+  id: string;
+  timestamp: string;
+  kind: "drop" | "spike" | "wifi_disconnect" | string;
+  cause: "local_wifi" | "isp" | "unknown" | string;
+  duration_s: number;
+  peak_ms: number | null;
+  baseline_ms: number | null;
+  gw_ms: number | null;
+  rssi_dbm: number | null;
+  rssi_delta_db: number | null;
+}
 
 export interface CustomPreset {
   id: string;
@@ -15,6 +158,9 @@ export interface AppSettings {
   language: Locale;
   theme: ThemeMode;
   font_size: FontSizeMode;
+  active_tab: AppTab;
+  lag_monitor_enabled: boolean;
+  show_technical_details: boolean;
   auto_refresh: boolean;
   live_ping: boolean;
   ping_target: string; // "1.1.1.1" | "secondary"
@@ -39,6 +185,9 @@ export interface SecretsPublicInfo {
   modem_user: string;
   has_password: boolean;
   modem_proxy: string;
+  active_profile_id: string | null;
+  active_driver: ModemDriverKind;
+  profiles: ModemProfilePublic[];
   data_dir: string;
 }
 
@@ -123,7 +272,7 @@ export interface RouterClient {
 }
 
 export interface TelemetryPayload {
-  status: "connected" | "no_wan" | "auth_required" | "offline";
+  status: "connected" | "no_wan" | "auth_required" | "offline" | "not_configured" | "unsupported" | "generic";
   error_msg: string | null;
   updated_at: string;
   rf: CellularRf;
@@ -188,7 +337,14 @@ export interface InitPayload {
   settings: AppSettings;
   startup_enabled: boolean;
   secrets_info: SecretsPublicInfo;
+  drivers: DriverMeta[];
+  pc_link: PcLinkInfo | null;
+  gateway_ip: string | null;
   telemetry: TelemetryPayload | null;
+  last_wifi_scan: WifiScanOnlyResult | null;
+  last_quick_result: QuickTestResultEvent | null;
+  verdicts: DiagnosticVerdict[];
+  incidents_count: number;
   busy: BusyStateEvent;
   app_watch_state: AppWatchEvent;
   aim_active: boolean;

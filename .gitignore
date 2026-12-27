@@ -5,6 +5,7 @@ baseline_modem_backup.json
 runs_history.csv
 runs_history.json
 runs_history.jsonl
+incidents.jsonl
 benchmark_results.csv
 benchmark_results.json
 *.log
@@ -19,7 +20,11 @@ src-tauri/gen/
 ModemControl.exe
 modem-control.exe
 jointelly-mt6890-control.exe
+netmark.exe
+NetMark.exe
 WebView2Loader.dll
+*.AppImage
+*.deb
 
 # OS / Editor
 .DS_Store

@@ -234,7 +234,7 @@ export function TelemetryCards({
                 <Tip
                   title={t("tipSinrTitle")}
                   body={t("tipSinrBody")}
-                  detail={`${t("tipSinrDetail")}${rf?.sinr_source ? `\nSource: ${rf.sinr_source}` : ""}`}
+                  detail={t("tipSinrDetail")}
                 >
                   <span className="whitespace-nowrap">
                     SINR{" "}
@@ -289,7 +289,7 @@ export function TelemetryCards({
             className="block min-w-0"
             title={t("tipRatModeTitle")}
             body={t("tipRatModeBody")}
-            detail={telemetry && !offline ? `RAT=${telemetry.rat_mode} · Lock=${telemetry.lock_display}` : undefined}
+            detail={telemetry && !offline ? `${ratLabel(telemetry.rat_mode)} · ${telemetry.lock_display}` : undefined}
           >
             <div className="text-[14.5px] font-bold tracking-tight text-[var(--text-strong)] truncate">
               {telemetry && !offline ? <BidiText text={ratLabel(telemetry.rat_mode)} /> : "—"}
@@ -299,7 +299,7 @@ export function TelemetryCards({
             <Tip
               title={t("tipRatModeTitle")}
               body={t("tipRatModeBody")}
-              detail={telemetry && !offline ? `RAT=${telemetry.rat_mode} · Lock=${telemetry.lock_display}` : undefined}
+              detail={telemetry && !offline ? `${ratLabel(telemetry.rat_mode)} · ${telemetry.lock_display}` : undefined}
               className="inline-flex min-w-0"
             >
               <span dir="ltr" className="truncate font-mono-num">

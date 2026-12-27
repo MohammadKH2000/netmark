@@ -1,11 +1,11 @@
 {
-  "name": "jointelly-mt6890-control",
+  "name": "netmark",
   "version": "1.0.0",
-  "description": "Lightweight cross-platform desktop control & RF diagnostics app for Jointelly MT6890 5G/4G modems",
+  "description": "Lightweight cross-platform Wi-Fi & network diagnostics utility with optional multi-modem control (Jointelly MT6890)",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/MohammadKH2000/jointelly-mt6890-control.git"
+    "url": "https://github.com/MohammadKH2000/netmark.git"
   },
   "private": true,
   "type": "module",

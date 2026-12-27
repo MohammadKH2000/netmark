@@ -1,0 +1,325 @@
+use crate::config::{atomic_write_text, AppPaths};
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const MAX_RING_SAMPLES: usize = 120;
+const MAX_STORED_INCIDENTS: usize = 500;
+static INCIDENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LagIncident {
+    pub id: String,
+    pub timestamp: String,
+    /// "drop" | "spike" | "wifi_disconnect"
+    pub kind: String,
+    /// "local_wifi" | "isp" | "unknown"
+    pub cause: String,
+    pub duration_s: u32,
+    pub peak_ms: Option<u32>,
+    pub baseline_ms: Option<f64>,
+    pub gw_ms: Option<u32>,
+    pub rssi_dbm: Option<i32>,
+    pub rssi_delta_db: Option<i32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MonitorSample {
+    pub timestamp: String,
+    pub gw_ms: Option<u32>,
+    pub wan_ms: Option<u32>,
+    pub wifi_connected: bool,
+    pub rssi_dbm: Option<i32>,
+}
+
+#[derive(Debug, Default)]
+pub struct LagMonitorState {
+    samples: VecDeque<MonitorSample>,
+    was_wifi_connected: Option<bool>,
+    drop_streak: u32,
+    drop_gw_failed: bool,
+    drop_start_rssi: Option<i32>,
+    drop_start_ts: Option<String>,
+    spike_streak: u32,
+    spike_peak_ms: Option<u32>,
+    spike_gw_failed: bool,
+    spike_start_rssi: Option<i32>,
+    spike_start_ts: Option<String>,
+    spike_baseline: Option<f64>,
+    spike_last_gw: Option<u32>,
+    recent_incident_ticks: u32,
+}
+
+impl LagMonitorState {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn health_status(&self) -> &'static str {
+        if self.drop_streak >= 2 || self.was_wifi_connected == Some(false) {
+            "fault"
+        } else if self.spike_streak >= 2 || self.recent_incident_ticks > 0 {
+            "warn"
+        } else {
+            "healthy"
+        }
+    }
+
+    /// Rolling median of healthy WAN RTT samples (excluding the latest streak).
+    pub fn baseline_wan_ms(&self) -> Option<f64> {
+        let mut vals: Vec<u32> = self.samples.iter().filter_map(|s| s.wan_ms).collect();
+        if vals.len() < 4 {
+            return None;
+        }
+        vals.sort_unstable();
+        let mid = vals.len() / 2;
+        if vals.len().is_multiple_of(2) {
+            Some(((vals[mid - 1] + vals[mid]) as f64 / 2.0 * 10.0).round() / 10.0)
+        } else {
+            Some(vals[mid] as f64)
+        }
+    }
+
+    fn classify_cause(gw_failed: bool, start_rssi: Option<i32>, cur_rssi: Option<i32>, gw_ms: Option<u32>) -> String {
+        let rssi_drop = match (start_rssi, cur_rssi) {
+            (Some(s), Some(c)) => s - c >= 8,
+            _ => false,
+        };
+        if gw_failed || rssi_drop || gw_ms.map(|g| g >= 60).unwrap_or(false) {
+            "local_wifi".to_string()
+        } else if gw_ms.is_some() {
+            "isp".to_string()
+        } else {
+            "unknown".to_string()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_incident(
+        ts: String,
+        kind: &str,
+        cause: String,
+        duration_s: u32,
+        peak_ms: Option<u32>,
+        baseline_ms: Option<f64>,
+        gw_ms: Option<u32>,
+        rssi_dbm: Option<i32>,
+        start_rssi: Option<i32>,
+    ) -> LagIncident {
+        let seq = INCIDENT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let rssi_delta_db = match (start_rssi, rssi_dbm) {
+            (Some(s), Some(c)) => Some(c - s),
+            _ => None,
+        };
+        LagIncident {
+            id: format!("inc_{seq}"),
+            timestamp: ts,
+            kind: kind.to_string(),
+            cause,
+            duration_s,
+            peak_ms,
+            baseline_ms,
+            gw_ms,
+            rssi_dbm,
+            rssi_delta_db,
+        }
+    }
+
+    /// Push a 2-second sample and return any finalized incident(s).
+    pub fn push_sample(&mut self, sample: MonitorSample) -> Vec<LagIncident> {
+        let mut emitted = Vec::new();
+        self.recent_incident_ticks = self.recent_incident_ticks.saturating_sub(1);
+
+        // Compute baseline BEFORE adding this sample so spikes compare against prior baseline.
+        let baseline = self.baseline_wan_ms();
+        let spike_threshold = baseline
+            .map(|b| (b * 3.0).max(80.0))
+            .unwrap_or(150.0);
+
+        // 1. Detect Wi-Fi disconnect transition
+        if let Some(prev_conn) = self.was_wifi_connected {
+            if prev_conn && !sample.wifi_connected {
+                let last_rssi = self.samples.back().and_then(|s| s.rssi_dbm);
+                emitted.push(Self::make_incident(
+                    sample.timestamp.clone(),
+                    "wifi_disconnect",
+                    "local_wifi".to_string(),
+                    2,
+                    None,
+                    baseline,
+                    sample.gw_ms,
+                    sample.rssi_dbm,
+                    last_rssi,
+                ));
+                self.recent_incident_ticks = 15;
+            }
+        }
+        self.was_wifi_connected = Some(sample.wifi_connected);
+
+        // 2. Detect full WAN drop (2+ consecutive failures)
+        if sample.wan_ms.is_none() {
+            if self.drop_streak == 0 {
+                self.drop_start_ts = Some(sample.timestamp.clone());
+                self.drop_start_rssi = self.samples.back().and_then(|s| s.rssi_dbm).or(sample.rssi_dbm);
+                self.drop_gw_failed = false;
+            }
+            self.drop_streak += 1;
+            if sample.gw_ms.is_none() {
+                self.drop_gw_failed = true;
+            }
+            // Clear any ongoing spike since we escalated into a full drop.
+            self.spike_streak = 0;
+        } else {
+            if self.drop_streak >= 2 {
+                let cause = Self::classify_cause(
+                    self.drop_gw_failed,
+                    self.drop_start_rssi,
+                    sample.rssi_dbm,
+                    sample.gw_ms,
+                );
+                emitted.push(Self::make_incident(
+                    self.drop_start_ts.take().unwrap_or_else(|| sample.timestamp.clone()),
+                    "drop",
+                    cause,
+                    self.drop_streak * 2,
+                    None,
+                    baseline,
+                    sample.gw_ms,
+                    sample.rssi_dbm,
+                    self.drop_start_rssi,
+                ));
+                self.recent_incident_ticks = 15;
+            }
+            self.drop_streak = 0;
+            self.drop_gw_failed = false;
+            self.drop_start_ts = None;
+            self.drop_start_rssi = None;
+
+            // 3. Detect lag spike (WAN RTT >= max(80ms, 3x baseline) for >= 2 consecutive samples)
+            let wan_rtt = sample.wan_ms.unwrap_or(0);
+            if baseline.is_some() && (wan_rtt as f64) >= spike_threshold {
+                if self.spike_streak == 0 {
+                    self.spike_start_ts = Some(sample.timestamp.clone());
+                    self.spike_start_rssi = self.samples.back().and_then(|s| s.rssi_dbm).or(sample.rssi_dbm);
+                    self.spike_peak_ms = Some(wan_rtt);
+                    self.spike_gw_failed = false;
+                    self.spike_baseline = baseline;
+                }
+                self.spike_streak += 1;
+                self.spike_peak_ms = Some(self.spike_peak_ms.unwrap_or(wan_rtt).max(wan_rtt));
+                self.spike_last_gw = sample.gw_ms;
+                if sample.gw_ms.is_none() || sample.gw_ms.map(|g| g >= 60).unwrap_or(false) {
+                    self.spike_gw_failed = true;
+                }
+            } else {
+                if self.spike_streak >= 2 {
+                    let cause = Self::classify_cause(
+                        self.spike_gw_failed,
+                        self.spike_start_rssi,
+                        sample.rssi_dbm,
+                        self.spike_last_gw,
+                    );
+                    emitted.push(Self::make_incident(
+                        self.spike_start_ts.take().unwrap_or_else(|| sample.timestamp.clone()),
+                        "spike",
+                        cause,
+                        self.spike_streak * 2,
+                        self.spike_peak_ms,
+                        self.spike_baseline,
+                        self.spike_last_gw,
+                        sample.rssi_dbm,
+                        self.spike_start_rssi,
+                    ));
+                    self.recent_incident_ticks = 15;
+                }
+                self.spike_streak = 0;
+                self.spike_peak_ms = None;
+                self.spike_gw_failed = false;
+                self.spike_start_ts = None;
+                self.spike_start_rssi = None;
+                self.spike_baseline = None;
+                self.spike_last_gw = None;
+            }
+        }
+
+        if self.samples.len() >= MAX_RING_SAMPLES {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(sample);
+
+        emitted
+    }
+
+    pub fn sample_count(&self) -> usize {
+        self.samples.len()
+    }
+}
+
+pub fn load_incidents(paths: &AppPaths) -> Vec<LagIncident> {
+    let Ok(f) = fs::File::open(&paths.incidents_jsonl) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in BufReader::new(f).lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(item) = serde_json::from_str::<LagIncident>(trimmed) {
+            out.push(item);
+        }
+    }
+    if out.len() > MAX_STORED_INCIDENTS {
+        let drop_n = out.len() - MAX_STORED_INCIDENTS;
+        out.drain(0..drop_n);
+    }
+    out
+}
+
+pub fn append_incident(paths: &AppPaths, inc: &LagIncident) {
+    if let Some(parent) = paths.incidents_jsonl.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut existing_count = 0usize;
+    if let Ok(f) = fs::File::open(&paths.incidents_jsonl) {
+        existing_count = BufReader::new(f).lines().count();
+    }
+    if existing_count >= MAX_STORED_INCIDENTS + 50 {
+        let mut items = load_incidents(paths);
+        items.push(inc.clone());
+        if items.len() > MAX_STORED_INCIDENTS {
+            let drain = items.len() - MAX_STORED_INCIDENTS;
+            items.drain(0..drain);
+        }
+        let body = items
+            .iter()
+            .filter_map(|i| serde_json::to_string(i).ok())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let _ = atomic_write_text(&paths.incidents_jsonl, &format!("{body}\n"));
+        return;
+    }
+    if let Ok(line) = serde_json::to_string(inc) {
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&paths.incidents_jsonl)
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
+pub fn clear_incidents(paths: &AppPaths) -> Result<(), String> {
+    if paths.incidents_jsonl.exists() {
+        fs::remove_file(&paths.incidents_jsonl).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub fn now_iso_local() -> String {
+    Local::now().format("%Y-%m-%dT%H:%M:%S").to_string()
+}

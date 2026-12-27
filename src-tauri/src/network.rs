@@ -1,4 +1,7 @@
 use crate::config::{AppPaths, ALL_LTE_BANDS, CF_IP, GOOGLE_IP};
+use crate::diagnostics::{
+    self, QuickTestResultEvent, WifiCheckResultEvent, WifiScanOnlyResult,
+};
 use crate::history;
 use crate::platform;
 use crate::ubus::{self, UbusClient};
@@ -443,15 +446,12 @@ where
     let lock = ubus::parse_cell_lock_state(&snap.cell_lock);
     let lock_desc = format_lock_desc(&lock.bands_4g);
 
-    emit(format!(
-        "  [1/4] Measuring idle latency (Gateway -> 1.1.1.1 -> {secondary_label} [{secondary_ip}])..."
-    ));
     let gw_ping = run_ping(gateway_ip, 15, 1000, cancel).await;
     let cf_ping = run_ping(CF_IP, 15, 1500, cancel).await;
     let sec_ping = run_ping(secondary_ip, 12, 1500, cancel).await;
 
     let (dns_8888, dns_1111, dns_gw) = if include_dns && !cancel.is_cancelled() {
-        emit("  [2/4] Benchmarking uncached UDP DNS (8.8.8.8 / 1.1.1.1 / Router)...".into());
+        emit("Checking DNS response speed...".into());
         (
             bench_dns(GOOGLE_IP, 4, cancel).await,
             bench_dns(CF_IP, 4, cancel).await,
@@ -470,7 +470,7 @@ where
         });
     }
 
-    emit("  [3/4] Running direct DL/UL load + split-hop bufferbloat (GW + WAN)...".into());
+    emit("Testing download & upload speed and lag under load...".into());
     let (dl_mbps, gw_dl_load, cf_dl_load) =
         run_load_phase("DL", 4, 8, None, gateway_ip, true, cancel).await;
     tokio::select! {
@@ -648,7 +648,8 @@ where
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_quick_test<F>(
-    ubus: &UbusClient,
+    ubus: Option<&UbusClient>,
+    fallback_gw: Option<&str>,
     paths: &AppPaths,
     note: &str,
     secondary_label: &str,
@@ -657,16 +658,34 @@ pub async fn run_quick_test<F>(
     proxy_url: &str,
     cancel: &CancellationToken,
     emit: F,
-) -> Result<(), String>
+) -> Result<Option<QuickTestResultEvent>, String>
 where
     F: Fn(String) + Send + Sync,
 {
-    let gw = ubus.modem_ip().await;
-    emit(format!("Starting Quick Benchmark (note='{note}', proxy={with_proxy})..."));
-    let snap = ubus.get_modem_snapshot(true).await.map_err(|e| e.to_string())?;
-    if !snap.errors.is_empty() {
-        emit(format!("[warn] Partial modem telemetry errors: {:?}", snap.errors));
-    }
+    let gw = resolve_gateway_ip(fallback_gw).await;
+    emit(format!("Starting Quick Test ({note})..."));
+    emit(format!("[tech] Active gateway target: {gw}"));
+
+    let snap = if let Some(client) = ubus {
+        match client.get_modem_snapshot(true).await {
+            Ok(s) => {
+                if !s.errors.is_empty() {
+                    emit(format!("[tech] Partial modem telemetry errors: {:?}", s.errors));
+                }
+                s
+            }
+            Err(e) => {
+                emit(format!("[tech] Modem optional telemetry skipped: {e}"));
+                ubus::ModemSnapshot::default()
+            }
+        }
+    } else {
+        ubus::ModemSnapshot::default()
+    };
+
+    emit(format!(
+        "Measuring idle ping (Local router → Internet → {secondary_label})..."
+    ));
     let rec = run_full_measurement(
         "quick",
         note,
@@ -683,70 +702,165 @@ where
     .await;
     if cancel.is_cancelled() {
         emit("Quick Test cancelled.".into());
-        return Ok(());
+        return Ok(None);
     }
-    if let Some(warn) = history::append_benchmark_records(paths, &[rec])? {
+
+    let gw_stats = PingStats {
+        avg_ms: rec.get("gw_avg_ms").and_then(|v| v.as_f64()),
+        max_ms: rec.get("gw_max_ms").and_then(|v| v.as_u64()).map(|v| v as u32),
+        jitter_ms: rec.get("gw_jitter_ms").and_then(|v| v.as_f64()),
+        loss_pct: rec.get("gw_loss_pct").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        ..Default::default()
+    };
+    let wan_stats = PingStats {
+        avg_ms: rec.get("cf_idle_avg_ms").and_then(|v| v.as_f64()),
+        max_ms: rec.get("cf_idle_max_ms").and_then(|v| v.as_u64()).map(|v| v as u32),
+        jitter_ms: rec.get("cf_idle_jitter_ms").and_then(|v| v.as_f64()),
+        loss_pct: rec.get("cf_idle_loss_pct").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        ..Default::default()
+    };
+    let dl_bloat = rec.get("dl_bloat_ms").and_then(|v| v.as_f64());
+    let ul_bloat = rec.get("ul_bloat_ms").and_then(|v| v.as_f64());
+    let gw_dl_bloat = rec.get("gw_dl_bloat_ms").and_then(|v| v.as_f64());
+    let gw_ul_bloat = rec.get("gw_ul_bloat_ms").and_then(|v| v.as_f64());
+    let bloat_grade = rec
+        .get("bloat_grade")
+        .and_then(|v| v.as_str())
+        .unwrap_or("N/A")
+        .to_string();
+    let dl_mbps = rec.get("dl_mbps").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let ul_mbps = rec.get("ul_mbps").and_then(|v| v.as_f64()).unwrap_or(0.0);
+
+    let verdicts = diagnostics::evaluate_bench_verdicts(
+        &gw_stats,
+        &wan_stats,
+        dl_bloat,
+        ul_bloat,
+        gw_dl_bloat,
+        gw_ul_bloat,
+        &bloat_grade,
+    );
+
+    if let Some(warn) = history::append_benchmark_records(paths, std::slice::from_ref(&rec))? {
         emit(format!("[warn] {warn}"));
     }
-    emit(format!("[OK] Saved to {}", paths.history_json.display()));
-    Ok(())
+    emit("[OK] Quick Test finished and saved to History.".into());
+    emit(format!("[tech] Saved record to {}", paths.history_json.display()));
+
+    Ok(Some(QuickTestResultEvent {
+        timestamp: rec
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        note: note.to_string(),
+        dl_mbps,
+        ul_mbps,
+        gw_avg_ms: gw_stats.avg_ms,
+        wan_avg_ms: wan_stats.avg_ms,
+        dl_bloat_ms: dl_bloat,
+        ul_bloat_ms: ul_bloat,
+        bloat_grade,
+        verdicts,
+    }))
+}
+
+pub async fn resolve_gateway_ip(fallback: Option<&str>) -> String {
+    if let Some(gw) = platform::get_default_gateway_ip().await {
+        if !gw.is_empty() {
+            return gw;
+        }
+    }
+    if let Some(fb) = fallback {
+        let trimmed = fb.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    CF_IP.to_string()
+}
+
+pub async fn run_wifi_scan_only() -> WifiScanOnlyResult {
+    let wf = platform::get_wifi_interface_info().await;
+    let scan = if wf.connected {
+        platform::scan_wifi_networks(&wf.bssid, wf.channel).await
+    } else {
+        Default::default()
+    };
+    let channel_map = diagnostics::build_channel_map(&scan, &wf);
+    let ev = if wf.connected {
+        platform::get_recent_wlan_events(24).await
+    } else {
+        Default::default()
+    };
+    let verdicts = diagnostics::evaluate_wifi_verdicts(&wf, &scan, &ev, None, None, None);
+    WifiScanOnlyResult {
+        timestamp: Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+        interface: wf,
+        channel_map,
+        verdicts,
+    }
 }
 
 pub async fn run_wifi_check<F>(
-    ubus: &UbusClient,
+    ubus: Option<&UbusClient>,
+    fallback_gw: Option<&str>,
     paths: &AppPaths,
     cancel: &CancellationToken,
     emit: F,
-) -> Result<(), String>
+) -> Result<Option<WifiCheckResultEvent>, String>
 where
     F: Fn(String) + Send + Sync,
 {
-    let gw_ip = ubus.modem_ip().await;
-    emit("[1/4] Reading PC Wi-Fi adapter & RF scan...".into());
+    let gw_ip = resolve_gateway_ip(fallback_gw).await;
+    emit("Scanning active Wi-Fi connection & nearby channels...".into());
     let pc = platform::get_pc_link_info().await;
     let wf = platform::get_wifi_interface_info().await;
     if !wf.connected {
         let hint = if pc.is_usb_tether {
-            " (USB phone tether active — use Aim Mode -> USB Phone to inspect phone Wi-Fi)"
+            " (USB phone tether active — switch Signal Finder to USB Phone)"
         } else {
             ""
         };
         emit(format!(
-            "Wi-Fi is currently NOT connected. Active interface: {} ({}){hint}",
+            "Wi-Fi is currently not connected. Active link: {} ({}){hint}",
             pc.iface, pc.link_type
         ));
-        return Ok(());
+        return Ok(None);
     }
     let scan = platform::scan_wifi_networks(&wf.bssid, wf.channel).await;
 
-    emit("[2/4] Reading Windows WLAN disconnect events (24h)...".into());
+    emit("Checking recent Wi-Fi disconnects (24h)...".into());
     let ev = platform::get_recent_wlan_events(24).await;
 
-    emit("[3/4] Querying router-side RSSI & Wi-Fi config...".into());
     let mut r_client = None;
     let mut wifi_adv = Value::Null;
-    match ubus.get_modem_snapshot(true).await {
-        Ok(snap) => {
-            if !snap.errors.is_empty() {
-                emit(format!("[warn] Partial router telemetry errors: {:?}", snap.errors));
+    if let Some(client) = ubus {
+        emit("[tech] Querying optional modem Wi-Fi telemetry...".into());
+        match client.get_modem_snapshot(true).await {
+            Ok(snap) => {
+                if !snap.errors.is_empty() {
+                    emit(format!("[tech] Partial modem telemetry errors: {:?}", snap.errors));
+                }
+                let mac = if !wf.mac.is_empty() { &wf.mac } else { &pc.mac };
+                r_client = ubus::match_router_client(&snap.ue, mac, "");
+                wifi_adv = snap.wifi_adv;
             }
-            let mac = if !wf.mac.is_empty() { &wf.mac } else { &pc.mac };
-            r_client = ubus::match_router_client(&snap.ue, mac, "");
-            wifi_adv = snap.wifi_adv;
+            Err(e) => emit(format!("[tech] Optional modem Wi-Fi query skipped: {e}")),
         }
-        Err(e) => emit(format!("[warn] Could not query router ubus: {e}")),
     }
 
     if cancel.is_cancelled() {
         emit("Wi-Fi Check cancelled.".into());
-        return Ok(());
+        return Ok(None);
     }
 
-    emit("[4/4] Pinging gateway (20 packets)...".into());
+    emit("Checking local router response (20 pings)...".into());
+    emit(format!("[tech] Gateway target: {gw_ip}"));
     let gw = run_ping(&gw_ip, 20, 1000, cancel).await;
     if cancel.is_cancelled() {
         emit("Wi-Fi Check cancelled.".into());
-        return Ok(());
+        return Ok(None);
     }
 
     let pc_rssi = wf.rssi_dbm;
@@ -756,61 +870,49 @@ where
         _ => None,
     };
     let spread = r_client.as_ref().and_then(|c| c.chain_spread_db);
+    let channel_map = diagnostics::build_channel_map(&scan, &wf);
+    let verdicts = diagnostics::evaluate_wifi_verdicts(&wf, &scan, &ev, Some(&gw), asym, spread);
 
-    emit("=== Wi-Fi Link Diagnostic ===".into());
-    emit(format!("Adapter        : {} ({})", wf.description, wf.name));
-    emit(format!("SSID / BSSID   : {} ({})", wf.ssid, if wf.bssid.is_empty() { "?" } else { &wf.bssid }));
     emit(format!(
-        "Band / Ch / PHY: {} | Channel {} | {}",
-        wf.band,
+        "[OK] Wi-Fi Check: {} · Ch {} · {} dBm · RX/TX {}/{} Mbps",
+        if wf.band.is_empty() { "Wi-Fi" } else { &wf.band },
         fmt_opt_u(wf.channel),
-        wf.radio_type
-    ));
-    emit(format!(
-        "Link Rates     : RX {} Mbps / TX {} Mbps",
+        pc_rssi.map(|x| x.to_string()).unwrap_or_else(|| "—".into()),
         fmt_opt_f(wf.rx_rate_mbps, 0),
         fmt_opt_f(wf.tx_rate_mbps, 0),
     ));
     emit(format!(
-        "Signal (PC)    : {}% ({} dBm)",
-        fmt_opt_u(wf.signal_pct),
-        pc_rssi.map(|x| x.to_string()).unwrap_or_else(|| "—".into())
+        "  Local Ping: {} ms avg (jitter {} ms, loss {}%) · 24h drops: {}",
+        fmt_opt_f(gw.avg_ms, 1),
+        fmt_opt_f(gw.jitter_ms, 1),
+        gw.loss_pct,
+        ev.disc,
+    ));
+    if scan.scan_available {
+        emit(format!(
+            "  Nearby networks: {} · Same ch: {} · Overlap: {} · Cleanest 2.4 GHz: {:?}",
+            scan.neighbor_bssids,
+            scan.competing_same_ch,
+            scan.competing_overlap_2g,
+            scan.cleanest_2g_channels
+        ));
+    } else {
+        emit("  Nearby scan unavailable (check OS Wi-Fi / Location permissions).".into());
+    }
+    emit(format!("[tech] Adapter: {} ({})", wf.description, wf.name));
+    emit(format!("[tech] BSSID: {} | Packet Errors RX={} TX={} Drop={} / {}",
+        if wf.bssid.is_empty() { "?" } else { &wf.bssid },
+        pc.rx_err, pc.tx_err, pc.rx_disc, pc.tx_disc
     ));
     if let Some(rc) = &r_client {
         emit(format!(
-            "Signal (Router): {} dBm avg (chains: {}) | Rate: {}/{} Mbps",
+            "[tech] Router RSSI: {} dBm avg (chains: {}) | Rate: {}/{} Mbps | Asym={} dB | Spread={} dB",
             fmt_opt_f(rc.rssi_avg_dbm, 1),
             rc.rssi_raw,
             fmt_opt_f(rc.dl_rate, 0),
             fmt_opt_f(rc.ul_rate, 0),
-        ));
-    }
-    if asym.is_some() || spread.is_some() {
-        let a_flag = if asym.map(|a| a.abs() > 10.0).unwrap_or(false) { " [WARN >10 dB]" } else { "" };
-        let s_flag = if spread.map(|s| s > 10).unwrap_or(false) { " [WARN >10 dB]" } else { "" };
-        emit(format!(
-            "RF Balance     : Asymmetry={} dB{a_flag} | Chain Spread={} dB{s_flag}",
             fmt_opt_f(asym, 1),
             spread.map(|x| x.to_string()).unwrap_or_else(|| "—".into()),
-        ));
-    }
-    emit(format!(
-        "Packet Errors  : RX err={}, TX err={}, RX disc={}, TX disc={}",
-        pc.rx_err, pc.tx_err, pc.rx_disc, pc.tx_disc
-    ));
-    if scan.scan_available {
-        emit(format!(
-            "RF Scan        : {} neighbors | Same-ch={} | Overlap={} | Ch Util={}% | Cleanest 2.4G: {:?}",
-            scan.neighbor_bssids,
-            scan.competing_same_ch,
-            scan.competing_overlap_2g,
-            fmt_opt_u(scan.active_ch_util_pct),
-            scan.cleanest_2g_channels
-        ));
-    } else {
-        emit(format!(
-            "RF Scan        : UNAVAILABLE (0 neighbor BSSIDs — check Windows Location Services) | Ch Util={}%",
-            fmt_opt_u(scan.active_ch_util_pct)
         ));
     }
     if let Some(g2) = wifi_adv.get("2.4G") {
@@ -820,27 +922,15 @@ where
         let md = wifi_mode_label(g2.get("wireless_mode").and_then(|v| v.as_str()).unwrap_or("?"));
         let pw = wifi_txpwr_label(wifi_adv.get("trans_power").and_then(|v| v.as_str()).unwrap_or("?"));
         let wmm = if wifi_adv.get("wmm_state").and_then(|v| v.as_str()) == Some("1") { "ON" } else { "OFF" };
-        emit(format!("Router 2.4G Cfg: {ch_lbl} | BW={bw} | Mode={md} | TXPower={pw} | WMM={wmm}"));
+        emit(format!("[tech] Modem 2.4G Cfg: {ch_lbl} | BW={bw} | Mode={md} | TXPower={pw} | WMM={wmm}"));
     }
-    emit(format!(
-        "WLAN Events 24h: Connects={}, Failed={}, Disconnects={}",
-        ev.conn, ev.fail, ev.disc
-    ));
     for item in &ev.recent {
-        let ev_name = if item.id == 8003 { "Disconnect (8003)" } else { "Failed (8002)" };
-        emit(format!("  -> {} | {ev_name} | {}", item.time, item.reason));
+        emit(format!("[tech] WLAN Event: {} | {} | {}", item.time, item.id, item.reason));
     }
-    emit(format!(
-        "Gateway Ping   : {}/{}/{} ms (min/avg/max) | Jitter={} ms | Loss={}%",
-        fmt_opt_u(gw.min_ms),
-        fmt_opt_f(gw.avg_ms, 1),
-        fmt_opt_u(gw.max_ms),
-        fmt_opt_f(gw.jitter_ms, 1),
-        gw.loss_pct
-    ));
 
+    let ts = Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
     let rec = json!({
-        "timestamp": Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+        "timestamp": ts,
         "label": "wifi_check",
         "link_type": "wifi",
         "wifi_channel": wf.channel,
@@ -862,7 +952,19 @@ where
         "gw_loss_pct": gw.loss_pct,
     });
     history::append_jsonl(paths, &rec);
-    Ok(())
+
+    Ok(Some(WifiCheckResultEvent {
+        timestamp: ts,
+        interface: wf,
+        channel_map,
+        gw_ping: gw,
+        drops_24h: ev.disc,
+        fail_24h: ev.fail,
+        router_rssi_avg_dbm: r_rssi,
+        asym_db: asym,
+        chain_spread_db: spread,
+        verdicts,
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -168,7 +168,7 @@ impl UbusClient {
         };
         if user.trim().is_empty() || pass.is_empty() {
             return Err(UbusError::Auth(
-                "Router credentials missing. Click the gear icon to set modem login or create secrets.json.".into(),
+                "Modem login is not configured. Open Settings to add your modem credentials.".into(),
             ));
         }
         let payload = json!({

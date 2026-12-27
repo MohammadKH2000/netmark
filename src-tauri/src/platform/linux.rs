@@ -117,6 +117,11 @@ fn persistent_exe_path() -> Result<PathBuf, String> {
 
 fn desktop_file_path() -> Option<PathBuf> {
     let home = std::env::var("HOME").ok()?;
+    Some(Path::new(&home).join(".config/autostart/netmark.desktop"))
+}
+
+fn legacy_desktop_file_path() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
     Some(Path::new(&home).join(".config/autostart/jointelly-mt6890-control.desktop"))
 }
 
@@ -135,13 +140,18 @@ pub fn get_startup_enabled() -> bool {
 
 pub fn set_startup_enabled(enabled: bool) -> Result<(), String> {
     let path = desktop_file_path().ok_or_else(|| "HOME not set".to_string())?;
+    if let Some(legacy) = legacy_desktop_file_path() {
+        if legacy.exists() {
+            let _ = fs::remove_file(&legacy);
+        }
+    }
     if enabled {
         let exe = persistent_exe_path()?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let content = format!(
-            "[Desktop Entry]\nType=Application\nName=Jointelly MT6890 Control\nExec=\"{}\" --minimized\nX-GNOME-Autostart-enabled=true\n",
+            "[Desktop Entry]\nType=Application\nName=NetMark\nExec=\"{}\" --minimized\nX-GNOME-Autostart-enabled=true\n",
             exe.display()
         );
         fs::write(&path, content).map_err(|e| e.to_string())
@@ -503,6 +513,17 @@ pub async fn get_recent_wlan_events(hours: u32) -> WlanEventsSummary {
     .await
     .map(|out| parse_linux_wlan_journal(&out))
     .unwrap_or_default()
+}
+
+/// Zero-subprocess default gateway lookup via `/proc/net/route`.
+pub async fn get_default_gateway_ip() -> Option<String> {
+    tokio::task::spawn_blocking(|| {
+        let raw = fs::read_to_string("/proc/net/route").ok()?;
+        super::parse_proc_net_route(&raw)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 pub fn open_folder(path: &Path) -> Result<(), String> {

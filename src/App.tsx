@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -7,35 +7,46 @@ import {
   Wifi,
   Crosshair,
   Radar,
-  TableProperties,
   Square,
   FolderOpen,
   ExternalLink,
-  RotateCcw,
-  Wrench,
+  Share2,
+  Check,
+  Router,
+  Plus,
+  KeyRound,
+  Settings,
+  Laptop,
+  Globe,
+  RefreshCw,
 } from "lucide-react";
 import type {
   AimUpdateEvent,
   AppSettings,
+  AppTab,
   AppWatchEvent,
   BusyStateEvent,
   CustomPreset,
+  DiagnosticVerdict,
+  DriverMeta,
   FontSizeMode,
   HistoryPayload,
   InitPayload,
+  LagIncident,
+  ModemProfileInput,
+  PcLinkInfo,
   PingSampleEvent,
-  SaveAllSettingsResult,
+  QuickTestResultEvent,
   SecretsPublicInfo,
-  SectionCardId,
   TelemetryCardId,
   TelemetryPayload,
   ThemeMode,
+  WifiCheckResultEvent,
+  WifiScanOnlyResult,
 } from "./types";
 import { I18nProvider, useI18n } from "./i18n";
 import { BidiText } from "./utils/bidi";
-import { usePointerSort } from "./hooks/usePointerSort";
 import { Tip } from "./components/Tooltip";
-import { CardChrome } from "./components/CardChrome";
 import { HeaderBar } from "./components/HeaderBar";
 import { TelemetryCards } from "./components/TelemetryCards";
 import { LivePingCard, type PingPoint } from "./components/LivePingCard";
@@ -46,14 +57,18 @@ import { HistoryModal } from "./components/HistoryModal";
 import { ClientsModal } from "./components/ClientsModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { ConfirmModal } from "./components/ConfirmModal";
+import { VerdictCards } from "./components/VerdictCards";
+import { ChannelMapCard } from "./components/ChannelMapCard";
 
 const DEFAULT_TELEMETRY_ORDER: TelemetryCardId[] = ["cellular", "mode_lock", "pc_link", "modem_wifi"];
-const DEFAULT_SECTION_ORDER: SectionCardId[] = ["telemetry", "live_ping", "bands", "controls", "log"];
 
 const DEFAULT_SETTINGS: AppSettings = {
   language: "en",
   theme: "system",
   font_size: "default",
+  active_tab: "overview",
+  lag_monitor_enabled: false,
+  show_technical_details: false,
   auto_refresh: false,
   live_ping: false,
   ping_target: "1.1.1.1",
@@ -69,23 +84,26 @@ const DEFAULT_SETTINGS: AppSettings = {
   secondary_ping_ip: "8.8.8.8",
   telemetry_order: DEFAULT_TELEMETRY_ORDER,
   hidden_telemetry: [],
-  section_order: DEFAULT_SECTION_ORDER,
+  section_order: ["telemetry", "live_ping", "bands", "controls", "log"],
   hidden_sections: [],
 };
 
 const DEFAULT_BUSY: BusyStateEvent = {
   busy: false,
-  label: "Connecting...",
-  color: "#d29922",
+  label: "Ready",
+  color: "#3fb950",
   mode: "",
   can_stop: false,
 };
 
 const FALLBACK_SECRETS_INFO: SecretsPublicInfo = {
   modem_ip: "192.168.70.1",
-  modem_user: "Admin",
+  modem_user: "",
   has_password: false,
   modem_proxy: "",
+  active_profile_id: null,
+  active_driver: "jointelly_mt6890",
+  profiles: [],
   data_dir: "",
 };
 
@@ -125,10 +143,6 @@ function useApplyAppearance(theme: ThemeMode, fontSize: FontSizeMode) {
   }, [fontSize]);
 }
 
-function sameArr<T>(a: T[], b: T[]): boolean {
-  return a.length === b.length && a.every((v, i) => v === b[i]);
-}
-
 function AppShell() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const settingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
@@ -137,7 +151,10 @@ function AppShell() {
   useApplyAppearance(settings.theme, settings.font_size);
 
   const [startupEnabled, setStartupEnabled] = useState(false);
-  const [secretsInfo, setSecretsInfo] = useState<SecretsPublicInfo | null>(null);
+  const [secretsInfo, setSecretsInfo] = useState<SecretsPublicInfo>(FALLBACK_SECRETS_INFO);
+  const [drivers, setDrivers] = useState<DriverMeta[]>([]);
+  const [pcLink, setPcLink] = useState<PcLinkInfo | null>(null);
+  const [gatewayIp, setGatewayIp] = useState<string | null>(null);
   const [telemetry, setTelemetry] = useState<TelemetryPayload | null>(null);
   const [busy, setBusy] = useState<BusyStateEvent>(DEFAULT_BUSY);
   const [appWatchState, setAppWatchState] = useState<AppWatchEvent>({
@@ -146,6 +163,14 @@ function AppShell() {
     active: false,
     restore_in_s: null,
   });
+
+  const [wifiScan, setWifiScan] = useState<WifiScanOnlyResult | null>(null);
+  const [wifiCheckResult, setWifiCheckResult] = useState<WifiCheckResultEvent | null>(null);
+  const [wifiScanning, setWifiScanning] = useState(false);
+  const [quickResult, setQuickResult] = useState<QuickTestResultEvent | null>(null);
+  const [verdicts, setVerdicts] = useState<DiagnosticVerdict[]>([]);
+  const [incidents, setIncidents] = useState<LagIncident[]>([]);
+  const [incidentsCount, setIncidentsCount] = useState(0);
 
   const [pingPoints, setPingPoints] = useState<PingPoint[]>([]);
   const [pingPaused, setPingPaused] = useState(false);
@@ -159,11 +184,14 @@ function AppShell() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const nextLogIdRef = useRef(1);
 
-  const [showHistory, setShowHistory] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyData, setHistoryData] = useState<HistoryPayload | null>(null);
+  const [shareCopied, setShareCopied] = useState(false);
+  const shareTimerRef = useRef<number | null>(null);
+
   const [showClients, setShowClients] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<"general" | "modems" | "automation" | undefined>(undefined);
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [confirmDlg, setConfirmDlg] = useState<{
     title: string;
@@ -178,6 +206,7 @@ function AppShell() {
   const gotLiveWatchRef = useRef(false);
   const gotLiveAimRef = useRef(false);
   const settingsSavingRef = useRef(false);
+  const autoScannedWifiRef = useRef(false);
 
   useEffect(() => {
     settingsRef.current = settings;
@@ -187,6 +216,12 @@ function AppShell() {
   useEffect(() => {
     settingsSavingRef.current = settingsSaving;
   }, [settingsSaving]);
+
+  useEffect(() => {
+    return () => {
+      if (shareTimerRef.current != null) window.clearTimeout(shareTimerRef.current);
+    };
+  }, []);
 
   const appendLog = useCallback((text: string) => {
     const id = nextLogIdRef.current++;
@@ -219,19 +254,44 @@ function AppShell() {
     [appendLog, pushSettings],
   );
 
-  const openHistory = useCallback(async () => {
-    setShowHistory(true);
+  const refreshHistory = useCallback(async () => {
     setHistoryLoading(true);
     try {
-      const data = await invoke<HistoryPayload>("get_history");
+      const [data, inc] = await Promise.all([
+        invoke<HistoryPayload>("get_history"),
+        invoke<LagIncident[]>("get_incidents"),
+      ]);
       setHistoryData(data);
+      setIncidents(inc);
+      setIncidentsCount(inc.length);
     } catch (e) {
-      console.error("[invoke:get_history]", e);
       appendLog(`[ERROR] Failed to load history: ${String(e)}`);
     } finally {
       setHistoryLoading(false);
     }
   }, [appendLog]);
+
+  const handleWifiScanOnly = useCallback(async () => {
+    setWifiScanning(true);
+    try {
+      const res = await invoke<WifiScanOnlyResult>("run_wifi_scan_only");
+      setWifiScan(res);
+      if (res.verdicts?.length) setVerdicts(res.verdicts);
+    } catch (e) {
+      appendLog(`[ERROR] Wi-Fi scan failed: ${String(e)}`);
+    } finally {
+      setWifiScanning(false);
+    }
+  }, [appendLog]);
+
+  useEffect(() => {
+    if (settings.active_tab === "history") {
+      refreshHistory();
+    } else if (settings.active_tab === "wifi" && !wifiScan && !autoScannedWifiRef.current) {
+      autoScannedWifiRef.current = true;
+      handleWifiScanOnly();
+    }
+  }, [settings.active_tab, wifiScan, refreshHistory, handleWifiScanOnly]);
 
   useEffect(() => {
     let mounted = true;
@@ -243,7 +303,14 @@ function AppShell() {
         pingTargetRef.current = mergedInit.ping_target;
         setSettings(mergedInit);
         setStartupEnabled(init.startup_enabled);
-        setSecretsInfo(init.secrets_info);
+        setSecretsInfo(init.secrets_info ?? FALLBACK_SECRETS_INFO);
+        setDrivers(init.drivers ?? []);
+        if (init.pc_link) setPcLink(init.pc_link);
+        if (init.gateway_ip) setGatewayIp(init.gateway_ip);
+        if (init.last_wifi_scan) setWifiScan(init.last_wifi_scan);
+        if (init.last_quick_result) setQuickResult(init.last_quick_result);
+        if (Array.isArray(init.verdicts)) setVerdicts(init.verdicts);
+        setIncidentsCount(init.incidents_count ?? 0);
         if (!gotLiveTelemetryRef.current && init.telemetry) {
           setTelemetry(init.telemetry);
           const ch = init.telemetry.wifi_2g_channel;
@@ -269,10 +336,14 @@ function AppShell() {
       .catch((e) => console.error("[invoke:get_init]", e));
 
     const unsubs: Promise<() => void>[] = [
+      listen<PcLinkInfo>("pc-link-update", (e) => {
+        if (mounted) setPcLink(e.payload);
+      }),
       listen<TelemetryPayload>("telemetry-update", (e) => {
         if (!mounted) return;
         gotLiveTelemetryRef.current = true;
         setTelemetry(e.payload);
+        if (e.payload.pc_link) setPcLink(e.payload.pc_link);
         const ch = e.payload.wifi_2g_channel;
         if (ch && ch !== "?" && ch !== lastSyncedCh.current) {
           lastSyncedCh.current = ch;
@@ -293,6 +364,42 @@ function AppShell() {
         gotLiveAimRef.current = true;
         setAimActive(e.payload.active);
         if (!e.payload.active) setAimData(null);
+      }),
+      listen<{ enabled: boolean }>("lag-monitor-state", (e) => {
+        if (!mounted) return;
+        setSettings((prev) => {
+          if (prev.lag_monitor_enabled === e.payload.enabled) return prev;
+          const next = { ...prev, lag_monitor_enabled: e.payload.enabled };
+          settingsRef.current = next;
+          return next;
+        });
+      }),
+      listen<LagIncident>("lag-incident", (e) => {
+        if (!mounted) return;
+        setIncidents((prev) => [...prev.slice(-499), e.payload]);
+        setIncidentsCount((c) => c + 1);
+      }),
+      listen<WifiScanOnlyResult>("wifi-scan-result", (e) => {
+        if (!mounted) return;
+        setWifiScan(e.payload);
+      }),
+      listen<WifiCheckResultEvent>("wifi-check-result", (e) => {
+        if (!mounted) return;
+        setWifiCheckResult(e.payload);
+        setWifiScan({
+          timestamp: e.payload.timestamp,
+          interface: e.payload.interface,
+          channel_map: e.payload.channel_map,
+          verdicts: e.payload.verdicts,
+        });
+      }),
+      listen<QuickTestResultEvent>("quick-test-result", (e) => {
+        if (!mounted) return;
+        setQuickResult(e.payload);
+      }),
+      listen<DiagnosticVerdict[]>("verdicts-update", (e) => {
+        if (!mounted) return;
+        setVerdicts(e.payload);
       }),
       listen<PingSampleEvent>("ping-sample", (e) => {
         if (!mounted) return;
@@ -331,7 +438,7 @@ function AppShell() {
     };
   }, [appendLog]);
 
-  const anyModalOpen = showHistory || showClients || showSettings || confirmDlg !== null;
+  const anyModalOpen = showClients || showSettings || confirmDlg !== null;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -342,8 +449,6 @@ function AppShell() {
           if (!settingsSavingRef.current) setShowSettings(false);
         } else if (showClients) {
           setShowClients(false);
-        } else if (showHistory) {
-          setShowHistory(false);
         }
         return;
       }
@@ -360,7 +465,7 @@ function AppShell() {
         invokeSafe("refresh_now");
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "h") {
         e.preventDefault();
-        openHistory();
+        pushSettingsSafe({ active_tab: "history" });
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "p") {
         e.preventDefault();
         pushSettingsSafe({ live_ping: !settingsRef.current.live_ping });
@@ -376,9 +481,39 @@ function AppShell() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [aimActive, anyModalOpen, busy.busy, confirmDlg, openHistory, pushSettingsSafe, showClients, showSettings, showHistory]);
+  }, [aimActive, anyModalOpen, busy.busy, confirmDlg, pushSettingsSafe, showClients, showSettings]);
 
-  const hasProxy = Boolean(secretsInfo?.modem_proxy?.trim());
+  const openSettingsAt = (section?: "general" | "modems" | "automation") => {
+    setSettingsSection(section);
+    setShowSettings(true);
+  };
+
+  const handleShareReport = async () => {
+    try {
+      const text = await invoke<string>("get_shareable_report", {
+        includeLatestWifi: true,
+        includeLatestBench: true,
+      });
+      await navigator.clipboard.writeText(text);
+      setShareCopied(true);
+      if (shareTimerRef.current != null) window.clearTimeout(shareTimerRef.current);
+      shareTimerRef.current = window.setTimeout(() => setShareCopied(false), 1800);
+    } catch (e) {
+      appendLog(`[ERROR] Failed to copy report: ${String(e)}`);
+    }
+  };
+
+  const handleClearIncidents = async () => {
+    try {
+      await invoke("clear_incidents");
+      setIncidents([]);
+      setIncidentsCount(0);
+    } catch (e) {
+      appendLog(`[ERROR] Failed to clear incidents: ${String(e)}`);
+    }
+  };
+
+  const hasProxy = Boolean(secretsInfo.modem_proxy?.trim());
 
   const handleToggleAim = () => {
     if (busy.busy) return;
@@ -399,77 +534,22 @@ function AppShell() {
     );
   };
 
-  const handleApplyBands = (rat: string, bands: string, label: string) => {
-    if (busy.busy) return;
-    setAimActive(false);
-    setAimData(null);
-    invokeSafe("apply_preset", { rat, bands, name: label }, (m) => appendLog(`[ERROR] ${m}`));
+  const handleSetActiveProfile = async (id: string) => {
+    const info = await invoke<SecretsPublicInfo>("set_active_modem_profile", { profileId: id });
+    setSecretsInfo(info);
+    return info;
   };
 
-  const handleSavePresets = (next: CustomPreset[]) => {
-    pushSettingsSafe({ custom_presets: next });
+  const handleSaveProfile = async (profile: ModemProfileInput, setActive: boolean) => {
+    const info = await invoke<SecretsPublicInfo>("save_modem_profile", { profile, setActive });
+    setSecretsInfo(info);
+    return info;
   };
 
-  const handleToggleAppWatch = () => {
-    if (!settings.app_watch_process.trim()) {
-      setShowSettings(true);
-      return;
-    }
-    pushSettingsSafe({ app_watch_enabled: !settings.app_watch_enabled });
-  };
-
-  const handleSweep = (title: string, body: string, confirmLabel: string) => {
-    if (busy.busy) return;
-    setConfirmDlg({
-      title,
-      body,
-      confirmLabel,
-      onConfirm: () => {
-        setConfirmDlg(null);
-        setAimActive(false);
-        setAimData(null);
-        invokeSafe("run_band_sweep", { withProxy: hasProxy && settings.with_proxy }, (m) => appendLog(`[ERROR] ${m}`));
-      },
-    });
-  };
-
-  const handleToggleTelemetryCard = (id: TelemetryCardId) => {
-    const cur = settingsRef.current.hidden_telemetry;
-    const next = cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id];
-    pushSettingsSafe({ hidden_telemetry: next });
-  };
-
-  const handleHideTelemetryCard = (id: TelemetryCardId) => {
-    const cur = settingsRef.current.hidden_telemetry;
-    if (!cur.includes(id)) pushSettingsSafe({ hidden_telemetry: [...cur, id] });
-  };
-
-  const handleToggleSectionCard = (id: SectionCardId) => {
-    if (id === "live_ping") {
-      pushSettingsSafe({ live_ping: !settingsRef.current.live_ping });
-      return;
-    }
-    const cur = settingsRef.current.hidden_sections;
-    const next = cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id];
-    pushSettingsSafe({ hidden_sections: next });
-  };
-
-  const handleHideSectionCard = (id: SectionCardId) => {
-    if (id === "live_ping") {
-      pushSettingsSafe({ live_ping: false });
-      return;
-    }
-    const cur = settingsRef.current.hidden_sections;
-    if (!cur.includes(id)) pushSettingsSafe({ hidden_sections: [...cur, id] });
-  };
-
-  const handleResetLayout = () => {
-    pushSettingsSafe({
-      telemetry_order: DEFAULT_TELEMETRY_ORDER,
-      hidden_telemetry: [],
-      section_order: DEFAULT_SECTION_ORDER,
-      hidden_sections: [],
-    });
+  const handleDeleteProfile = async (profileId: string) => {
+    const info = await invoke<SecretsPublicInfo>("delete_modem_profile", { profileId });
+    setSecretsInfo(info);
+    return info;
   };
 
   const chOptions = ["11", "1", "6", "0"];
@@ -481,9 +561,19 @@ function AppShell() {
         settings={settings}
         startupEnabled={startupEnabled}
         secretsInfo={secretsInfo}
+        drivers={drivers}
+        pcLink={pcLink}
+        gatewayIp={gatewayIp}
         telemetry={telemetry}
         busy={busy}
         appWatchState={appWatchState}
+        wifiScan={wifiScan}
+        wifiCheckResult={wifiCheckResult}
+        wifiScanning={wifiScanning}
+        quickResult={quickResult}
+        verdicts={verdicts}
+        incidents={incidents}
+        incidentsCount={incidentsCount}
         pingPoints={pingPoints}
         pingPaused={pingPaused}
         aimActive={aimActive}
@@ -493,42 +583,68 @@ function AppShell() {
         quickTag={quickTag}
         logs={logs}
         hasProxy={hasProxy}
-        showHistory={showHistory}
         historyLoading={historyLoading}
         historyData={historyData}
+        shareCopied={shareCopied}
         showClients={showClients}
         showSettings={showSettings}
+        settingsSection={settingsSection}
         confirmDlg={confirmDlg}
+        onChangeTab={(tab) => pushSettingsSafe({ active_tab: tab })}
         onSetStartup={async (v) => {
           try {
             const actual = await invoke<boolean>("set_startup", { enabled: v });
             setStartupEnabled(actual);
-            appendLog(`[UI] Startup ${actual ? "enabled" : "disabled"}.`);
+            appendLog(`Startup ${actual ? "enabled" : "disabled"}.`);
           } catch (e) {
             appendLog(`[ERROR] Could not update startup entry: ${String(e)}`);
           }
         }}
+        onToggleLagMonitor={async (v) => {
+          try {
+            const actual = await invoke<boolean>("set_lag_monitor", { enabled: v });
+            setSettings((prev) => {
+              const next = { ...prev, lag_monitor_enabled: actual };
+              settingsRef.current = next;
+              return next;
+            });
+          } catch (e) {
+            appendLog(`[ERROR] Could not toggle monitor: ${String(e)}`);
+          }
+        }}
         onPushSettings={pushSettingsSafe}
         onRefresh={() => invokeSafe("refresh_now")}
-        onOpenSettings={() => setShowSettings(true)}
+        onOpenSettings={openSettingsAt}
         onOpenClients={() => setShowClients(true)}
-        onOpenHistory={openHistory}
+        onRefreshHistory={refreshHistory}
+        onClearIncidents={handleClearIncidents}
+        onShareReport={handleShareReport}
+        onRescanWifi={handleWifiScanOnly}
         onChangePingTarget={(tgt) => {
           setPingPoints([]);
           setPingPaused(false);
           pushSettingsSafe({ ping_target: tgt });
         }}
         onClearPing={() => setPingPoints([])}
-        onToggleAppWatch={handleToggleAppWatch}
-        onSavePresets={handleSavePresets}
-        onApplyBands={handleApplyBands}
+        onToggleAppWatch={() => {
+          if (!settings.app_watch_process.trim()) {
+            openSettingsAt("automation");
+            return;
+          }
+          pushSettingsSafe({ app_watch_enabled: !settings.app_watch_enabled });
+        }}
+        onSavePresets={(next: CustomPreset[]) => pushSettingsSafe({ custom_presets: next })}
+        onApplyBands={(rat, bands, label) => {
+          if (busy.busy) return;
+          setAimActive(false);
+          setAimData(null);
+          invokeSafe("apply_preset", { rat, bands, name: label }, (m) => appendLog(`[ERROR] ${m}`));
+        }}
         onReorderTelemetry={(next) => pushSettingsSafe({ telemetry_order: next })}
-        onToggleTelemetryCard={handleToggleTelemetryCard}
-        onHideTelemetryCard={handleHideTelemetryCard}
-        onReorderSections={(next) => pushSettingsSafe({ section_order: next })}
-        onToggleSectionCard={handleToggleSectionCard}
-        onHideSectionCard={handleHideSectionCard}
-        onResetLayout={handleResetLayout}
+        onHideTelemetryCard={(id) => {
+          const cur = settingsRef.current.hidden_telemetry;
+          if (!cur.includes(id)) pushSettingsSafe({ hidden_telemetry: [...cur, id] });
+        }}
         onEnableTether={() => {
           setAimActive(false);
           setAimData(null);
@@ -554,7 +670,22 @@ function AppShell() {
           invokeSafe("run_wifi_check", undefined, (m) => appendLog(`[ERROR] ${m}`));
         }}
         onToggleAim={handleToggleAim}
-        onSweep={handleSweep}
+        onSweep={(title, body, confirmLabel) => {
+          if (busy.busy) return;
+          setConfirmDlg({
+            title,
+            body,
+            confirmLabel,
+            onConfirm: () => {
+              setConfirmDlg(null);
+              setAimActive(false);
+              setAimData(null);
+              invokeSafe("run_band_sweep", { withProxy: hasProxy && settings.with_proxy }, (m) =>
+                appendLog(`[ERROR] ${m}`),
+              );
+            },
+          });
+        }}
         onStop={() => invokeSafe("stop_active_task", undefined, (m) => appendLog(`[ERROR] ${m}`))}
         onOpenWebUi={() => invokeSafe("open_modem_webui", undefined, (m) => appendLog(`[ERROR] ${m}`))}
         onOpenFolder={() => invokeSafe("open_data_folder", undefined, (m) => appendLog(`[ERROR] ${m}`))}
@@ -568,28 +699,19 @@ function AppShell() {
           invokeSafe("reset_aim_peak");
         }}
         onClearLogs={() => setLogs([])}
-        onCloseHistory={() => setShowHistory(false)}
         onCloseClients={() => setShowClients(false)}
         onCloseSettings={() => setShowSettings(false)}
         onSavingSettingsChange={setSettingsSaving}
-        onSaveAllSettings={async ({ credentials, settingsPatch }) => {
+        onSaveSettings={async (patch) => {
           const prevSecIp = settingsRef.current.secondary_ping_ip;
-          const mergedSettings: AppSettings = { ...settingsRef.current, ...settingsPatch };
-          const res = await invoke<SaveAllSettingsResult>("save_all_settings", {
-            settings: mergedSettings,
-            modemIp: credentials.modem_ip,
-            modemUser: credentials.modem_user,
-            modemPass: credentials.modem_pass ?? null,
-            modemProxy: credentials.modem_proxy,
-          });
-          settingsRef.current = res.settings;
-          pingTargetRef.current = res.settings.ping_target;
-          setSettings(res.settings);
-          setSecretsInfo(res.secrets_info);
-          if (res.settings.ping_target !== "1.1.1.1" && res.settings.secondary_ping_ip !== prevSecIp) {
+          const saved = await pushSettings(patch);
+          if (saved.ping_target !== "1.1.1.1" && saved.secondary_ping_ip !== prevSecIp) {
             setPingPoints([]);
           }
         }}
+        onSaveProfile={handleSaveProfile}
+        onDeleteProfile={handleDeleteProfile}
+        onSetActiveProfile={handleSetActiveProfile}
         onCloseConfirm={() => setConfirmDlg(null)}
       />
     </I18nProvider>
@@ -599,10 +721,20 @@ function AppShell() {
 interface ViewProps {
   settings: AppSettings;
   startupEnabled: boolean;
-  secretsInfo: SecretsPublicInfo | null;
+  secretsInfo: SecretsPublicInfo;
+  drivers: DriverMeta[];
+  pcLink: PcLinkInfo | null;
+  gatewayIp: string | null;
   telemetry: TelemetryPayload | null;
   busy: BusyStateEvent;
   appWatchState: AppWatchEvent;
+  wifiScan: WifiScanOnlyResult | null;
+  wifiCheckResult: WifiCheckResultEvent | null;
+  wifiScanning: boolean;
+  quickResult: QuickTestResultEvent | null;
+  verdicts: DiagnosticVerdict[];
+  incidents: LagIncident[];
+  incidentsCount: number;
   pingPoints: PingPoint[];
   pingPaused: boolean;
   aimActive: boolean;
@@ -612,11 +744,12 @@ interface ViewProps {
   quickTag: string;
   logs: LogEntry[];
   hasProxy: boolean;
-  showHistory: boolean;
   historyLoading: boolean;
   historyData: HistoryPayload | null;
+  shareCopied: boolean;
   showClients: boolean;
   showSettings: boolean;
+  settingsSection?: "general" | "modems" | "automation";
   confirmDlg: {
     title: string;
     body: string;
@@ -624,24 +757,24 @@ interface ViewProps {
     danger?: boolean;
     onConfirm: () => void;
   } | null;
+  onChangeTab: (tab: AppTab) => void;
   onSetStartup: (v: boolean) => void;
+  onToggleLagMonitor: (v: boolean) => void;
   onPushSettings: (patch: Partial<AppSettings>) => void;
   onRefresh: () => void;
-  onOpenSettings: () => void;
+  onOpenSettings: (section?: "general" | "modems" | "automation") => void;
   onOpenClients: () => void;
-  onOpenHistory: () => void;
+  onRefreshHistory: () => void;
+  onClearIncidents: () => void;
+  onShareReport: () => void;
+  onRescanWifi: () => void;
   onChangePingTarget: (t: string) => void;
   onClearPing: () => void;
   onToggleAppWatch: () => void;
   onSavePresets: (next: CustomPreset[]) => void;
   onApplyBands: (rat: string, bands: string, label: string) => void;
   onReorderTelemetry: (next: TelemetryCardId[]) => void;
-  onToggleTelemetryCard: (id: TelemetryCardId) => void;
   onHideTelemetryCard: (id: TelemetryCardId) => void;
-  onReorderSections: (next: SectionCardId[]) => void;
-  onToggleSectionCard: (id: SectionCardId) => void;
-  onHideSectionCard: (id: SectionCardId) => void;
-  onResetLayout: () => void;
   onEnableTether: () => void;
   onSetChannel: (ch: string) => void;
   onApplyChannel: () => void;
@@ -657,440 +790,751 @@ interface ViewProps {
   onChangeAimTarget: (t: string) => void;
   onResetAimPeak: () => void;
   onClearLogs: () => void;
-  onCloseHistory: () => void;
   onCloseClients: () => void;
   onCloseSettings: () => void;
   onSavingSettingsChange: (saving: boolean) => void;
-  onSaveAllSettings: (payload: {
-    credentials: {
-      modem_ip: string;
-      modem_user: string;
-      modem_pass?: string;
-      modem_proxy: string;
-    };
-    settingsPatch: Partial<AppSettings>;
-  }) => Promise<void>;
+  onSaveSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  onSaveProfile: (profile: ModemProfileInput, setActive: boolean) => Promise<SecretsPublicInfo>;
+  onDeleteProfile: (profileId: string) => Promise<SecretsPublicInfo>;
+  onSetActiveProfile: (profileId: string) => Promise<SecretsPublicInfo>;
   onCloseConfirm: () => void;
 }
 
 function AppView(p: ViewProps) {
   const { t } = useI18n();
-  const webUiUrl = p.telemetry?.modem_ip ? `https://${p.telemetry.modem_ip}` : "https://192.168.70.1";
+  const activeTab = p.settings.active_tab;
+  const activeProfile =
+    p.secretsInfo.profiles.find((pr) => pr.id === p.secretsInfo.active_profile_id) ?? null;
+  const effectiveLink = p.pcLink ?? p.telemetry?.pc_link ?? null;
+  const webUiUrl = activeProfile ? `https://${activeProfile.host}` : p.gatewayIp ? `https://${p.gatewayIp}` : "";
 
-  const visibleTelemetryCount = p.settings.telemetry_order.filter(
-    (id) => !p.settings.hidden_telemetry.includes(id),
-  ).length;
+  const isMt6890Connected =
+    activeProfile?.driver === "jointelly_mt6890" &&
+    (p.telemetry?.status === "connected" || p.telemetry?.status === "no_wan");
 
-  const visibleSections = useMemo(
-    () =>
-      p.settings.section_order.filter((id) => {
-        if (id === "telemetry") return visibleTelemetryCount > 0 && !p.settings.hidden_sections.includes("telemetry");
-        if (id === "live_ping") return p.settings.live_ping;
-        return !p.settings.hidden_sections.includes(id);
-      }),
-    [p.settings.section_order, p.settings.hidden_sections, p.settings.live_ping, visibleTelemetryCount],
-  );
-
-  const { draggingId, overId, registerItem, startDrag } = usePointerSort<SectionCardId>(
-    visibleSections,
-    (nextVisible) => {
-      const nextFull: SectionCardId[] = [...nextVisible];
-      for (const id of p.settings.section_order) {
-        if (!nextFull.includes(id)) nextFull.push(id);
-      }
-      p.onReorderSections(nextFull);
-    },
-    "y",
-  );
-
-  const hasCustomOrder =
-    !sameArr(p.settings.telemetry_order, DEFAULT_TELEMETRY_ORDER) ||
-    !sameArr(p.settings.section_order, DEFAULT_SECTION_ORDER);
-
-  const sectionDragCls = (id: SectionCardId) =>
-    draggingId === id
-      ? "card-dragging"
-      : draggingId && overId === id
-        ? "card-drop-target"
-        : "";
-
-  const renderSection = (id: SectionCardId) => {
-    const dragCls = sectionDragCls(id);
-
-    if (id === "telemetry") {
-      return (
-        <div key={id} ref={registerItem(id)} data-section-id={id} className={`shrink-0 ${dragCls}`}>
-          <TelemetryCards
-            telemetry={p.telemetry}
-            order={p.settings.telemetry_order}
-            hidden={p.settings.hidden_telemetry}
-            onReorder={p.onReorderTelemetry}
-            onHideCard={p.onHideTelemetryCard}
-            onOpenClients={p.onOpenClients}
-            onOpenSettings={p.onOpenSettings}
-          />
-        </div>
-      );
-    }
-
-    if (id === "live_ping") {
-      return (
-        <div key={id} ref={registerItem(id)} data-section-id={id} className="shrink-0">
-          <LivePingCard
-            points={p.pingPoints}
-            target={p.settings.ping_target}
-            secondaryLabel={p.settings.secondary_ping_label}
-            secondaryIp={p.settings.secondary_ping_ip}
-            paused={p.pingPaused || p.busy.busy || p.aimActive}
-            onChangeTarget={p.onChangePingTarget}
-            onClear={p.onClearPing}
-            onDragStart={(e) => startDrag(id, e)}
-            onHide={() => p.onHideSectionCard(id)}
-            dragClassName={dragCls}
-          />
-        </div>
-      );
-    }
-
-    if (id === "bands") {
-      return (
-        <div key={id} ref={registerItem(id)} data-section-id={id} className="shrink-0">
-          <BandControlCard
-            customPresets={p.settings.custom_presets}
-            telemetry={p.telemetry}
-            busy={p.busy.busy}
-            appWatchEnabled={p.settings.app_watch_enabled}
-            appWatchProcess={p.settings.app_watch_process}
-            appWatchBands={p.settings.app_watch_bands}
-            appWatchCooldownS={p.settings.app_watch_cooldown_s}
-            appWatchState={p.appWatchState}
-            onToggleAppWatch={p.onToggleAppWatch}
-            onSavePresets={p.onSavePresets}
-            onApplyBands={p.onApplyBands}
-            onDragStart={(e) => startDrag(id, e)}
-            onHide={() => p.onHideSectionCard(id)}
-            dragClassName={dragCls}
-          />
-        </div>
-      );
-    }
-
-    if (id === "controls") {
-      return (
-        <section
-          key={id}
-          ref={registerItem(id)}
-          data-section-id={id}
-          className={`group/card glass-card rounded-xl px-3 py-2 flex flex-col gap-2 shrink-0 ${dragCls}`}
-        >
-          {/* Compact Card Header with Drag & Hide Chrome */}
-          <div className="flex items-center justify-between gap-2">
-            <span className="flex items-center gap-1.5 text-[10px] font-bold tracking-wider text-[var(--text-muted)] uppercase">
-              <Wrench className="h-3 w-3 text-[var(--text-accent-icon)]" />
-              {t("cardTools")}
-            </span>
-            <CardChrome
-              onDragStart={(e) => startDrag(id, e)}
-              onHide={() => p.onHideSectionCard(id)}
-            />
-          </div>
-
-          {/* Row 1: USB Tether & Modem Wi-Fi */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <Tip title={t("tipUsbTetherTitle")} body={t("tipUsbTetherBody")}>
-                <button
-                  type="button"
-                  disabled={p.busy.busy}
-                  onClick={p.onEnableTether}
-                  className="flex items-center gap-1.5 rounded-lg bg-[#1f6feb] px-3 py-1.5 text-[12px] font-semibold text-white shadow-[0_1px_12px_rgba(31,111,235,0.35)] transition-all duration-150 active:scale-[0.97] hover:bg-[#388bfd] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-                >
-                  <Usb className="h-3.5 w-3.5" />
-                  <BidiText text={t("enableUsbTether")} />
-                </button>
-              </Tip>
-
-              <div className="hidden sm:block h-5 w-px bg-[var(--divider)] mx-1" />
-
-              <span className="text-[11px] text-[var(--text-muted)]">
-                <BidiText text={t("ch24Label")} />
-              </span>
-              <Tip title={t("tipWifi2gChTitle")} body={t("tipWifi2gChBody")}>
-                <select
-                  value={p.channel}
-                  disabled={p.busy.busy}
-                  onChange={(e) => p.onSetChannel(e.target.value)}
-                  aria-label={t("tipWifi2gChTitle")}
-                  className="rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-2 py-1 text-[12px] text-[var(--text-primary)] outline-none focus:border-[#388bfd] disabled:opacity-40"
-                >
-                  {p.chOptions.map((c) => (
-                    <option key={c} value={c}>
-                      {c === "0" ? `\u20660\u2069 (${t("autoCh")})` : c}
-                    </option>
-                  ))}
-                </select>
-              </Tip>
-              <Tip title={t("tipWifi2gChTitle")} body={t("tipWifi2gChBody")}>
-                <button
-                  type="button"
-                  disabled={p.busy.busy}
-                  onClick={p.onApplyChannel}
-                  className="rounded-lg border border-[var(--border)] bg-[var(--bg-btn)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] transition-all duration-150 active:scale-[0.97] hover:bg-[var(--bg-btn-hover)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-                >
-                  {t("apply")}
-                </button>
-              </Tip>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <span className="text-[11px] text-[var(--text-muted)]">
-                <BidiText text={t("wifi5gLabel")} />
-              </span>
-              <Tip title={t("tipWifi5gTitle")} body={t("tipWifi5gBody")}>
-                <div className="flex rounded-lg border border-[var(--border)] bg-[var(--bg-inset)] p-0.5 text-[11px] font-semibold">
-                  {(["up", "down"] as const).map((act) => {
-                    const isActive =
-                      (act === "up" && p.telemetry?.wifi_5g_state === "UP") ||
-                      (act === "down" && p.telemetry?.wifi_5g_state === "DOWN");
-                    return (
-                      <button
-                        key={act}
-                        type="button"
-                        disabled={p.busy.busy}
-                        onClick={() => p.onSetWifi5g(act)}
-                        className={`rounded-md px-2.5 py-0.5 transition-colors cursor-pointer disabled:opacity-40 ${
-                          isActive
-                            ? act === "up"
-                              ? "bg-[#238636] text-white"
-                              : "bg-[var(--bg-off-pill)] text-[var(--text-strong)]"
-                            : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                        }`}
-                      >
-                        {act === "up" ? t("on") : t("off")}
-                      </button>
-                    );
-                  })}
-                </div>
-              </Tip>
-            </div>
-          </div>
-
-          <div className="h-px w-full bg-[var(--divider)]" />
-
-          {/* Row 2: Benchmarks & Diagnostics */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Tip title={t("tipQuickTestTitle")} body={t("tipQuickTestBody")}>
-                <button
-                  type="button"
-                  disabled={p.busy.busy}
-                  onClick={p.onQuickTest}
-                  className="flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-btn)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] transition-all duration-150 active:scale-[0.97] hover:border-[#388bfd]/50 hover:bg-[var(--bg-btn-hover)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-                >
-                  <Gauge className="h-3.5 w-3.5 text-[var(--text-accent-icon)]" />
-                  {t("quickTest")}
-                </button>
-              </Tip>
-
-              <Tip title={t("tipQuickTagTitle")} body={t("tipQuickTagBody")}>
-                <input
-                  value={p.quickTag}
-                  disabled={p.busy.busy}
-                  onChange={(e) => p.onSetQuickTag(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !p.busy.busy) {
-                      e.preventDefault();
-                      p.onQuickTest();
-                    }
-                  }}
-                  placeholder={t("tagPlaceholder")}
-                  className="w-28 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-2 py-1 text-[11px] text-[var(--text-primary)] placeholder-[var(--text-faint)] outline-none focus:border-[#388bfd] disabled:opacity-40"
-                />
-              </Tip>
-
-              <Tip
-                title={t("tipCustomProxyTitle")}
-                body={p.hasProxy ? t("tipCustomProxyBody") : t("tipCustomProxyDisabled")}
-                detail={p.hasProxy ? p.secretsInfo?.modem_proxy : undefined}
-              >
-                <label
-                  className={`flex items-center gap-1.5 px-1.5 text-[11px] select-none ${
-                    p.hasProxy ? "text-[var(--text-muted)] cursor-pointer" : "text-[var(--text-faint)] cursor-not-allowed"
-                  }`}
-                >
-                  <input
-                    type="checkbox"
-                    checked={p.hasProxy && p.settings.with_proxy}
-                    disabled={p.busy.busy || !p.hasProxy}
-                    onChange={(e) => p.onPushSettings({ with_proxy: e.target.checked })}
-                    className="accent-[#1f6feb] rounded"
-                  />
-                  <span>
-                    <BidiText text={t("customProxy")} />
-                  </span>
-                </label>
-              </Tip>
-
-              <Tip title={t("tipWifiCheckTitle")} body={t("tipWifiCheckBody")}>
-                <button
-                  type="button"
-                  disabled={p.busy.busy}
-                  onClick={p.onWifiCheck}
-                  className="flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-btn)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] transition-all duration-150 active:scale-[0.97] hover:bg-[var(--bg-btn-hover)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-                >
-                  <Wifi className="h-3.5 w-3.5 text-[var(--text-orange)]" />
-                  {t("wifiCheck")}
-                </button>
-              </Tip>
-
-              <Tip title={t("tipAimModeTitle")} body={t("tipAimModeBody")} shortcut="Ctrl+M">
-                <button
-                  type="button"
-                  disabled={p.busy.busy}
-                  onClick={p.onToggleAim}
-                  className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition-all duration-150 active:scale-[0.97] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
-                    p.aimActive
-                      ? "border-[#388bfd] bg-[#1f6feb] text-white shadow-[0_0_12px_rgba(31,111,235,0.4)]"
-                      : "border-[var(--border)] bg-[var(--bg-btn)] text-[var(--text-primary)] hover:bg-[var(--bg-btn-hover)]"
-                  }`}
-                >
-                  <Crosshair className="h-3.5 w-3.5" />
-                  {t("aimLabel")}: {p.aimActive ? t("on") : t("off")}
-                </button>
-              </Tip>
-
-              <Tip title={t("tipBandSweepTitle")} body={t("tipBandSweepBody")}>
-                <button
-                  type="button"
-                  disabled={p.busy.busy}
-                  onClick={() => p.onSweep(t("confirmSweepTitle"), t("confirmSweepBody"), t("startSweep"))}
-                  className="flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-btn)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] transition-all duration-150 active:scale-[0.97] hover:bg-[var(--bg-btn-hover)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-                >
-                  <Radar className="h-3.5 w-3.5 text-[var(--text-purple)]" />
-                  {t("bandSweep")}
-                </button>
-              </Tip>
-
-              <Tip title={t("tipHistoryTitle")} body={t("tipHistoryBody")} shortcut="Ctrl+H">
-                <button
-                  type="button"
-                  onClick={p.onOpenHistory}
-                  className="flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-btn)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] transition-all duration-150 active:scale-[0.97] hover:bg-[var(--bg-btn-hover)] cursor-pointer"
-                >
-                  <TableProperties className="h-3.5 w-3.5 text-[var(--text-success)]" />
-                  {t("history")}
-                </button>
-              </Tip>
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              <Tip title={t("tipStopTitle")} body={t("tipStopBody")}>
-                <button
-                  type="button"
-                  disabled={!p.busy.can_stop}
-                  onClick={p.onStop}
-                  className="flex items-center gap-1 rounded-lg border border-[#f85149]/40 bg-[#f85149]/15 px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-danger)] transition-all duration-150 active:scale-[0.97] hover:bg-[#f85149]/25 disabled:border-[var(--border-subtle)] disabled:bg-[var(--bg-chip)] disabled:text-[var(--text-faint)] disabled:cursor-not-allowed cursor-pointer"
-                >
-                  <Square className="h-3 w-3 fill-current" />
-                  {t("stop")}
-                </button>
-              </Tip>
-              <Tip title={t("tipWebUiTitle")} body={t("tipWebUiBody")} detail={webUiUrl}>
-                <button
-                  type="button"
-                  onClick={p.onOpenWebUi}
-                  className="flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg-chip)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition-all duration-150 active:scale-[0.97] hover:bg-[var(--bg-chip-hover)] cursor-pointer"
-                >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                  {t("webUi")}
-                </button>
-              </Tip>
-              <Tip title={t("tipFolderTitle")} body={t("tipFolderBody")} detail={p.secretsInfo?.data_dir || undefined}>
-                <button
-                  type="button"
-                  onClick={p.onOpenFolder}
-                  className="flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg-chip)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] transition-all duration-150 active:scale-[0.97] hover:bg-[var(--bg-chip-hover)] cursor-pointer"
-                >
-                  <FolderOpen className="h-3.5 w-3.5" />
-                  {t("folder")}
-                </button>
-              </Tip>
-            </div>
-          </div>
-
-          {p.aimActive && (
-            <AimModeBar
-              target={p.settings.aim_target}
-              data={p.aimData}
-              onChangeTarget={p.onChangeAimTarget}
-              onResetPeak={p.onResetAimPeak}
-            />
-          )}
-        </section>
-      );
-    }
-
-    return (
-      <div key={id} ref={registerItem(id)} data-section-id={id} className="flex min-h-[180px] flex-1 flex-col">
-        <LogConsole
-          lines={p.logs}
-          onClear={p.onClearLogs}
-          onDragStart={(e) => startDrag(id, e)}
-          onHide={() => p.onHideSectionCard(id)}
-          dragClassName={dragCls}
-        />
-      </div>
-    );
-  };
+  const wfIface = p.wifiCheckResult?.interface ?? p.wifiScan?.interface ?? null;
 
   return (
     <div className="flex h-full flex-col bg-[var(--bg-app)] text-[var(--text-primary)]">
       <HeaderBar
+        activeTab={activeTab}
         busy={p.busy}
+        pcLink={p.pcLink}
         telemetry={p.telemetry}
         startupEnabled={p.startupEnabled}
+        lagMonitorEnabled={p.settings.lag_monitor_enabled}
         livePing={p.settings.live_ping}
         autoRefresh={p.settings.auto_refresh}
-        hiddenTelemetry={p.settings.hidden_telemetry}
-        hiddenSections={p.settings.hidden_sections}
-        hasCustomOrder={hasCustomOrder}
+        incidentsCount={p.incidentsCount}
+        onChangeTab={p.onChangeTab}
         onToggleStartup={p.onSetStartup}
+        onToggleLagMonitor={p.onToggleLagMonitor}
         onToggleLivePing={(v) => p.onPushSettings({ live_ping: v })}
         onToggleAuto={(v) => p.onPushSettings({ auto_refresh: v })}
-        onToggleTelemetryCard={p.onToggleTelemetryCard}
-        onToggleSectionCard={p.onToggleSectionCard}
-        onResetLayout={p.onResetLayout}
         onRefresh={p.onRefresh}
-        onOpenSettings={p.onOpenSettings}
+        onOpenSettings={() => p.onOpenSettings()}
       />
 
-      <main className="flex min-h-0 flex-1 flex-col gap-2 px-3 py-2.5 overflow-y-auto">
-        {visibleSections.length === 0 ? (
-          <div className="glass-card m-auto flex flex-col items-center gap-3 rounded-2xl px-8 py-7 text-center">
-            <p className="text-[13px] font-medium text-[var(--text-secondary)]">{t("allCardsHidden")}</p>
-            <button
-              type="button"
-              onClick={p.onResetLayout}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#1f6feb] px-3.5 py-1.5 text-[12px] font-semibold text-white hover:bg-[#388bfd] cursor-pointer"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              {t("restoreLayout")}
-            </button>
-          </div>
-        ) : (
-          visibleSections.map(renderSection)
+      <main className="flex min-h-0 flex-1 flex-col gap-2.5 px-3.5 py-2.5 overflow-y-auto">
+        {/* ================= OVERVIEW TAB ================= */}
+        {activeTab === "overview" && (
+          <>
+            {/* Compact Active Link Summary */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 shrink-0">
+              <section className="glass-card rounded-xl px-3.5 py-2.5 flex items-center gap-3 min-w-0">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#3fb950]/12 text-[var(--text-success)]">
+                  <Laptop className="h-4 w-4" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="text-[10px] font-bold tracking-wider uppercase text-[var(--text-muted)]">
+                    {t("cardPcLink")}
+                  </div>
+                  <div className="text-[13.5px] font-bold text-[var(--text-strong)] truncate">
+                    <bdi dir="ltr">
+                      {effectiveLink?.is_usb_tether
+                        ? "USB Tether"
+                        : effectiveLink?.link_type === "wifi"
+                          ? `Wi-Fi${effectiveLink.speed ? ` · ${effectiveLink.speed}` : ""}`
+                          : effectiveLink?.link_type === "ethernet"
+                            ? `Ethernet${effectiveLink.speed ? ` · ${effectiveLink.speed}` : ""}`
+                            : "—"}
+                    </bdi>
+                  </div>
+                  <div dir="ltr" className="text-[10.5px] text-[var(--text-dim)] truncate font-mono-num">
+                    {effectiveLink?.iface || "—"}
+                  </div>
+                </div>
+              </section>
+
+              <section className="glass-card rounded-xl px-3.5 py-2.5 flex items-center gap-3 min-w-0">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#1f6feb]/15 text-[var(--text-accent-icon)]">
+                  <Globe className="h-4 w-4" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="text-[10px] font-bold tracking-wider uppercase text-[var(--text-muted)]">
+                    {t("gatewayLabel")}
+                  </div>
+                  <div dir="ltr" className="text-[13.5px] font-bold text-[var(--text-strong)] font-mono-num truncate">
+                    {p.gatewayIp || activeProfile?.host || "—"}
+                  </div>
+                  <div className="text-[10.5px] text-[var(--text-dim)] truncate">
+                    {p.quickResult
+                      ? `${p.quickResult.dl_mbps.toFixed(1)} / ${p.quickResult.ul_mbps.toFixed(1)} Mbps · ${p.quickResult.bloat_grade}`
+                      : t("ready")}
+                  </div>
+                </div>
+              </section>
+
+              <section className="glass-card rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2 min-w-0">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#a371f7]/15 text-[var(--text-purple)]">
+                    <Router className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[10px] font-bold tracking-wider uppercase text-[var(--text-muted)]">
+                      {t("tabModem")}
+                    </div>
+                    <div className="text-[13px] font-bold text-[var(--text-strong)] truncate">
+                      {isMt6890Connected && p.telemetry?.rf.combo_band
+                        ? p.telemetry.rf.combo_band
+                        : activeProfile
+                          ? activeProfile.name
+                          : t("ready")}
+                    </div>
+                    <div className="text-[10.5px] text-[var(--text-dim)] truncate">
+                      {isMt6890Connected
+                        ? `${p.telemetry?.rf.rsrp_dbm != null ? `${p.telemetry.rf.rsrp_dbm.toFixed(0)} dBm` : t("connected")}`
+                        : activeProfile
+                          ? activeProfile.driver_label
+                          : t("tabWifi")}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => p.onChangeTab("modem")}
+                  className="shrink-0 rounded-lg border border-[var(--border)] bg-[var(--bg-chip)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-chip-hover)] cursor-pointer"
+                >
+                  {t("tabModem")}
+                </button>
+              </section>
+            </div>
+
+            {/* Plain-English Verdicts */}
+            <VerdictCards verdicts={p.verdicts} />
+
+            {/* Live Dual-Hop Ping Sparkline */}
+            {p.settings.live_ping && (
+              <LivePingCard
+                points={p.pingPoints}
+                target={p.settings.ping_target}
+                secondaryLabel={p.settings.secondary_ping_label}
+                secondaryIp={p.settings.secondary_ping_ip}
+                paused={p.pingPaused || p.busy.busy || p.aimActive}
+                onChangeTarget={p.onChangePingTarget}
+                onClear={p.onClearPing}
+              />
+            )}
+
+            {/* Quick Test & Share Report Bar */}
+            <section className="glass-card rounded-xl px-3.5 py-2.5 flex flex-col gap-2 shrink-0">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Tip title={t("tipQuickTestTitle")} body={t("tipQuickTestBody")}>
+                    <button
+                      type="button"
+                      disabled={p.busy.busy}
+                      onClick={p.onQuickTest}
+                      className="flex items-center gap-1.5 rounded-lg bg-[#1f6feb] px-3 py-1.5 text-[12px] font-semibold text-white shadow-[0_1px_12px_rgba(31,111,235,0.35)] hover:bg-[#388bfd] disabled:opacity-40 cursor-pointer"
+                    >
+                      <Gauge className="h-3.5 w-3.5" />
+                      {t("quickTest")}
+                    </button>
+                  </Tip>
+
+                  <Tip title={t("tipQuickTagTitle")} body={t("tipQuickTagBody")}>
+                    <input
+                      value={p.quickTag}
+                      disabled={p.busy.busy}
+                      onChange={(e) => p.onSetQuickTag(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !p.busy.busy) {
+                          e.preventDefault();
+                          p.onQuickTest();
+                        }
+                      }}
+                      placeholder={t("tagPlaceholder")}
+                      className="w-32 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-2.5 py-1 text-[11.5px] text-[var(--text-primary)] placeholder-[var(--text-faint)] outline-none focus:border-[#388bfd] disabled:opacity-40"
+                    />
+                  </Tip>
+
+                  {p.hasProxy && (
+                    <Tip title={t("tipCustomProxyTitle")} body={t("tipCustomProxyBody")}>
+                      <label className="flex items-center gap-1.5 px-1 text-[11px] text-[var(--text-muted)] cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={p.settings.with_proxy}
+                          disabled={p.busy.busy}
+                          onChange={(e) => p.onPushSettings({ with_proxy: e.target.checked })}
+                          className="accent-[#1f6feb] rounded"
+                        />
+                        <span>
+                          <BidiText text={t("customProxy")} />
+                        </span>
+                      </label>
+                    </Tip>
+                  )}
+
+                  {p.busy.can_stop && (
+                    <button
+                      type="button"
+                      onClick={p.onStop}
+                      className="flex items-center gap-1 rounded-lg border border-[#f85149]/40 bg-[#f85149]/15 px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-danger)] hover:bg-[#f85149]/25 cursor-pointer"
+                    >
+                      <Square className="h-3 w-3 fill-current" />
+                      {t("stop")}
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={p.onShareReport}
+                    className="flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-chip)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-secondary)] hover:bg-[var(--bg-chip-hover)] cursor-pointer"
+                  >
+                    {p.shareCopied ? (
+                      <Check className="h-3.5 w-3.5 text-[var(--text-success)]" />
+                    ) : (
+                      <Share2 className="h-3.5 w-3.5 text-[var(--text-accent-icon)]" />
+                    )}
+                    {p.shareCopied ? t("reportCopied") : t("shareReport")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={p.onOpenFolder}
+                    className="flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg-chip)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-chip-hover)] cursor-pointer"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    {t("folder")}
+                  </button>
+                </div>
+              </div>
+
+              {p.quickResult ? (
+                <div
+                  dir="ltr"
+                  className="grid grid-cols-2 sm:grid-cols-5 gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-3 py-2 font-mono-num text-[11.5px]"
+                >
+                  <div>
+                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">DL</div>
+                    <div className="font-bold text-[var(--text-success)]">{p.quickResult.dl_mbps.toFixed(1)} Mbps</div>
+                  </div>
+                  <div>
+                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">UL</div>
+                    <div className="font-bold text-[var(--text-accent)]">{p.quickResult.ul_mbps.toFixed(1)} Mbps</div>
+                  </div>
+                  <div>
+                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">Local</div>
+                    <div className="font-semibold text-[var(--text-primary)]">
+                      {p.quickResult.gw_avg_ms != null ? `${p.quickResult.gw_avg_ms.toFixed(1)} ms` : "—"}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">WAN</div>
+                    <div className="font-semibold text-[var(--text-primary)]">
+                      {p.quickResult.wan_avg_ms != null ? `${p.quickResult.wan_avg_ms.toFixed(1)} ms` : "—"}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">Grade</div>
+                    <div className="font-bold text-[var(--text-strong)]">{p.quickResult.bloat_grade}</div>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  <BidiText text={t("noQuickResult")} />
+                </p>
+              )}
+            </section>
+
+            {/* Collapsed-by-default Activity Log Drawer */}
+            <LogConsole
+              lines={p.logs}
+              showTechnicalDetails={p.settings.show_technical_details}
+              collapsible
+              defaultCollapsed
+              onClear={p.onClearLogs}
+            />
+          </>
+        )}
+
+        {/* ================= WI-FI TAB ================= */}
+        {activeTab === "wifi" && (
+          <>
+            <ChannelMapCard
+              data={p.wifiScan?.channel_map ?? null}
+              connected={wfIface ? wfIface.connected : effectiveLink?.link_type === "wifi"}
+              scanning={p.wifiScanning}
+              onRescan={p.onRescanWifi}
+            />
+
+            {/* Wi-Fi Link Quality Metrics */}
+            <section className="glass-card rounded-xl p-3 flex flex-col gap-2.5 shrink-0">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-[11px] font-bold tracking-wider uppercase text-[var(--text-strong)]">
+                  <Wifi className="h-3.5 w-3.5 text-[var(--text-orange)]" />
+                  {t("wifiLinkQuality")}
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Tip title={t("tipWifiCheckTitle")} body={t("tipWifiCheckBody")}>
+                    <button
+                      type="button"
+                      disabled={p.busy.busy}
+                      onClick={p.onWifiCheck}
+                      className="flex items-center gap-1.5 rounded-lg bg-[#1f6feb] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[#388bfd] disabled:opacity-40 cursor-pointer"
+                    >
+                      <Wifi className="h-3.5 w-3.5" />
+                      {t("wifiCheck")}
+                    </button>
+                  </Tip>
+                  <Tip title={t("tipAimModeTitle")} body={t("tipAimModeBody")} shortcut="Ctrl+M">
+                    <button
+                      type="button"
+                      disabled={p.busy.busy}
+                      onClick={p.onToggleAim}
+                      className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold cursor-pointer disabled:opacity-40 ${
+                        p.aimActive
+                          ? "border-[#388bfd] bg-[#1f6feb] text-white"
+                          : "border-[var(--border)] bg-[var(--bg-btn)] text-[var(--text-primary)] hover:bg-[var(--bg-btn-hover)]"
+                      }`}
+                    >
+                      <Crosshair className="h-3.5 w-3.5" />
+                      {t("aimLabel")}: {p.aimActive ? t("on") : t("off")}
+                    </button>
+                  </Tip>
+                  {p.busy.can_stop && (
+                    <button
+                      type="button"
+                      onClick={p.onStop}
+                      className="flex items-center gap-1 rounded-lg border border-[#f85149]/40 bg-[#f85149]/15 px-2.5 py-1 text-[11px] font-semibold text-[var(--text-danger)] cursor-pointer"
+                    >
+                      <Square className="h-3 w-3 fill-current" />
+                      {t("stop")}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2">
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2.5 py-2">
+                  <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("linkSignal")}</div>
+                  <div dir="ltr" className="font-mono-num text-[13px] font-bold text-[var(--text-strong)]">
+                    {wfIface?.rssi_dbm != null
+                      ? `${wfIface.rssi_dbm} dBm`
+                      : wfIface?.signal_pct != null
+                        ? `${wfIface.signal_pct}%`
+                        : "—"}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2.5 py-2">
+                  <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("linkRates")}</div>
+                  <div dir="ltr" className="font-mono-num text-[13px] font-bold text-[var(--text-strong)]">
+                    {wfIface?.rx_rate_mbps != null || wfIface?.tx_rate_mbps != null
+                      ? `${wfIface?.rx_rate_mbps?.toFixed(0) ?? "—"}/${wfIface?.tx_rate_mbps?.toFixed(0) ?? "—"}`
+                      : effectiveLink?.speed || "—"}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2.5 py-2">
+                  <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("linkChannel")}</div>
+                  <div dir="ltr" className="font-mono-num text-[13px] font-bold text-[var(--text-strong)]">
+                    {wfIface?.channel != null ? `Ch ${wfIface.channel}` : "—"}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2.5 py-2">
+                  <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("linkDrops24h")}</div>
+                  <div dir="ltr" className="font-mono-num text-[13px] font-bold text-[var(--text-strong)]">
+                    {p.wifiCheckResult != null ? p.wifiCheckResult.drops_24h : "—"}
+                  </div>
+                </div>
+                {p.wifiCheckResult?.asym_db != null && (
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2.5 py-2">
+                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("linkAsym")}</div>
+                    <div dir="ltr" className="font-mono-num text-[13px] font-bold text-[var(--text-strong)]">
+                      {p.wifiCheckResult.asym_db >= 0 ? "+" : ""}
+                      {p.wifiCheckResult.asym_db.toFixed(1)} dB
+                    </div>
+                  </div>
+                )}
+                {p.wifiCheckResult?.chain_spread_db != null && (
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2.5 py-2">
+                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("linkSpread")}</div>
+                    <div dir="ltr" className="font-mono-num text-[13px] font-bold text-[var(--text-strong)]">
+                      {p.wifiCheckResult.chain_spread_db} dB
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {p.aimActive && (
+                <AimModeBar
+                  target={p.settings.aim_target}
+                  data={p.aimData}
+                  onChangeTarget={p.onChangeAimTarget}
+                  onResetPeak={p.onResetAimPeak}
+                />
+              )}
+            </section>
+
+            <VerdictCards verdicts={p.wifiCheckResult?.verdicts ?? p.wifiScan?.verdicts ?? []} />
+          </>
+        )}
+
+        {/* ================= HISTORY TAB ================= */}
+        {activeTab === "history" && (
+          <HistoryModal
+            inline
+            data={p.historyData}
+            incidents={p.incidents}
+            loading={p.historyLoading}
+            secondaryLabel={p.settings.secondary_ping_label}
+            shareCopied={p.shareCopied}
+            onRefresh={p.onRefreshHistory}
+            onClearIncidents={p.onClearIncidents}
+            onShareReport={p.onShareReport}
+          />
+        )}
+
+        {/* ================= MODEM TAB (ALWAYS VISIBLE) ================= */}
+        {activeTab === "modem" && (
+          <>
+            {/* Multi-Modem Profile Switcher Bar */}
+            <section className="glass-card rounded-xl px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <Router className="h-4 w-4 text-[var(--text-accent-icon)] shrink-0" />
+                <span className="text-[11px] font-semibold text-[var(--text-muted)]">
+                  {t("switchModemLabel")}:
+                </span>
+                {p.secretsInfo.profiles.length > 0 ? (
+                  <select
+                    value={p.secretsInfo.active_profile_id ?? ""}
+                    onChange={(e) => {
+                      if (e.target.value) {
+                        p.onSetActiveProfile(e.target.value).catch(() => {});
+                      }
+                    }}
+                    className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] outline-none focus:border-[#388bfd]"
+                  >
+                    {p.secretsInfo.profiles.map((pr) => (
+                      <option key={pr.id} value={pr.id}>
+                        {pr.name} — {pr.driver_label} ({pr.host})
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className="text-[11.5px] text-[var(--text-dim)]">{t("noModemsTitle")}</span>
+                )}
+                {activeProfile && (
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                      isMt6890Connected
+                        ? "bg-[#3fb950]/15 text-[var(--text-success)]"
+                        : p.telemetry?.status === "auth_required"
+                          ? "bg-[#d29922]/15 text-[var(--text-warn)]"
+                          : activeProfile.driver === "jointelly_mt6890"
+                            ? "bg-[#f85149]/15 text-[var(--text-danger)]"
+                            : "bg-[#1f6feb]/15 text-[var(--text-accent)]"
+                    }`}
+                  >
+                    {isMt6890Connected
+                      ? p.telemetry?.status === "no_wan"
+                        ? t("noWan")
+                        : t("connected")
+                      : p.telemetry?.status === "auth_required"
+                        ? t("authRequired")
+                        : activeProfile.driver === "jointelly_mt6890"
+                          ? t("modemOffline")
+                          : activeProfile.driver_label}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => p.onOpenSettings("modems")}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg-btn)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-btn-hover)] cursor-pointer"
+                >
+                  {p.secretsInfo.profiles.length === 0 ? (
+                    <>
+                      <Plus className="h-3 w-3" />
+                      {t("addModem")}
+                    </>
+                  ) : (
+                    <>
+                      <Settings className="h-3 w-3" />
+                      {t("manageModems")}
+                    </>
+                  )}
+                </button>
+                {webUiUrl && (
+                  <button
+                    type="button"
+                    onClick={p.onOpenWebUi}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg-chip)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-chip-hover)] cursor-pointer"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    {t("webUi")}
+                  </button>
+                )}
+              </div>
+            </section>
+
+            {/* Empty / Generic / Planned / Auth-Needed States */}
+            {!activeProfile ? (
+              <section className="glass-card rounded-2xl px-6 py-10 flex flex-col items-center text-center gap-3">
+                <Router className="h-9 w-9 text-[var(--text-accent-icon)] opacity-80" />
+                <h2 className="text-[15px] font-semibold text-[var(--text-strong)]">{t("noModemsTitle")}</h2>
+                <p className="max-w-md text-[12px] text-[var(--text-muted)] leading-relaxed">
+                  <BidiText text={t("noModemsBody")} />
+                </p>
+                <button
+                  type="button"
+                  onClick={() => p.onOpenSettings("modems")}
+                  className="mt-1 inline-flex items-center gap-1.5 rounded-lg bg-[#1f6feb] px-4 py-2 text-[12px] font-semibold text-white hover:bg-[#388bfd] cursor-pointer"
+                >
+                  <Plus className="h-4 w-4" />
+                  {t("addModem")}
+                </button>
+              </section>
+            ) : activeProfile.driver === "generic_router" ? (
+              <section className="glass-card rounded-2xl px-6 py-10 flex flex-col items-center text-center gap-3">
+                <Globe className="h-9 w-9 text-[var(--text-accent-icon)] opacity-80" />
+                <h2 className="text-[15px] font-semibold text-[var(--text-strong)]">{t("genericModemTitle")}</h2>
+                <p className="max-w-md text-[12px] text-[var(--text-muted)] leading-relaxed">
+                  <BidiText text={t("genericModemBody")} />
+                </p>
+                <div className="flex gap-2 mt-1">
+                  <button
+                    type="button"
+                    onClick={p.onOpenWebUi}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#1f6feb] px-4 py-2 text-[12px] font-semibold text-white hover:bg-[#388bfd] cursor-pointer"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    {t("webUi")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => p.onOpenSettings("modems")}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-btn)] px-4 py-2 text-[12px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-btn-hover)] cursor-pointer"
+                  >
+                    {t("manageModems")}
+                  </button>
+                </div>
+              </section>
+            ) : activeProfile.driver === "zlt_x28" ? (
+              <section className="glass-card rounded-2xl px-6 py-10 flex flex-col items-center text-center gap-3">
+                <Router className="h-9 w-9 text-[var(--text-purple)] opacity-80" />
+                <h2 className="text-[15px] font-semibold text-[var(--text-strong)]">{t("plannedModemTitle")}</h2>
+                <p className="max-w-md text-[12px] text-[var(--text-muted)] leading-relaxed">
+                  <BidiText text={t("plannedModemBody")} />
+                </p>
+                <div className="flex gap-2 mt-1">
+                  <button
+                    type="button"
+                    onClick={p.onOpenWebUi}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#1f6feb] px-4 py-2 text-[12px] font-semibold text-white hover:bg-[#388bfd] cursor-pointer"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    {t("webUi")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => p.onOpenSettings("modems")}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-btn)] px-4 py-2 text-[12px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-btn-hover)] cursor-pointer"
+                  >
+                    {t("manageModems")}
+                  </button>
+                </div>
+              </section>
+            ) : (
+              <>
+                <TelemetryCards
+                  telemetry={p.telemetry}
+                  order={p.settings.telemetry_order}
+                  hidden={p.settings.hidden_telemetry}
+                  onReorder={p.onReorderTelemetry}
+                  onHideCard={p.onHideTelemetryCard}
+                  onOpenClients={p.onOpenClients}
+                  onOpenSettings={() => p.onOpenSettings("modems")}
+                />
+
+                {!isMt6890Connected && (
+                  <div className="glass-card rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 border border-[#d29922]/30">
+                    <div className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+                      <KeyRound className="h-4 w-4 text-[var(--text-warn)] shrink-0" />
+                      <span>
+                        {p.telemetry?.status === "auth_required" ? t("tipConfigLoginBody") : t("unreachable")}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={p.onRefresh}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg-btn)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-btn-hover)] cursor-pointer"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        {t("refresh")}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => p.onOpenSettings("modems")}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#1f6feb] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#388bfd] cursor-pointer"
+                      >
+                        {t("configureLogin")}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <BandControlCard
+                  customPresets={p.settings.custom_presets}
+                  telemetry={p.telemetry}
+                  busy={p.busy.busy}
+                  appWatchEnabled={p.settings.app_watch_enabled}
+                  appWatchProcess={p.settings.app_watch_process}
+                  appWatchBands={p.settings.app_watch_bands}
+                  appWatchCooldownS={p.settings.app_watch_cooldown_s}
+                  appWatchState={p.appWatchState}
+                  onToggleAppWatch={p.onToggleAppWatch}
+                  onSavePresets={p.onSavePresets}
+                  onApplyBands={p.onApplyBands}
+                />
+
+                {/* Modem Hardware Controls */}
+                <section className="glass-card rounded-xl px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Tip title={t("tipUsbTetherTitle")} body={t("tipUsbTetherBody")}>
+                      <button
+                        type="button"
+                        disabled={p.busy.busy}
+                        onClick={p.onEnableTether}
+                        className="flex items-center gap-1.5 rounded-lg bg-[#1f6feb] px-3 py-1.5 text-[11.5px] font-semibold text-white hover:bg-[#388bfd] disabled:opacity-40 cursor-pointer"
+                      >
+                        <Usb className="h-3.5 w-3.5" />
+                        <BidiText text={t("enableUsbTether")} />
+                      </button>
+                    </Tip>
+
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      <BidiText text={t("ch24Label")} />
+                    </span>
+                    <select
+                      value={p.channel}
+                      disabled={p.busy.busy || !isMt6890Connected}
+                      onChange={(e) => p.onSetChannel(e.target.value)}
+                      className="rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[#388bfd] disabled:opacity-40"
+                    >
+                      {p.chOptions.map((c) => (
+                        <option key={c} value={c}>
+                          {c === "0" ? `0 (${t("autoCh")})` : c}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={p.busy.busy || !isMt6890Connected}
+                      onClick={p.onApplyChannel}
+                      className="rounded-lg border border-[var(--border)] bg-[var(--bg-btn)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-btn-hover)] disabled:opacity-40 cursor-pointer"
+                    >
+                      {t("apply")}
+                    </button>
+
+                    <div className="flex items-center gap-1.5 ms-2">
+                      <span className="text-[11px] text-[var(--text-muted)]">
+                        <BidiText text={t("wifi5gLabel")} />
+                      </span>
+                      <div className="flex rounded-lg border border-[var(--border)] bg-[var(--bg-inset)] p-0.5 text-[11px] font-semibold">
+                        {(["up", "down"] as const).map((act) => {
+                          const isAct =
+                            (act === "up" && p.telemetry?.wifi_5g_state === "UP") ||
+                            (act === "down" && p.telemetry?.wifi_5g_state === "DOWN");
+                          return (
+                            <button
+                              key={act}
+                              type="button"
+                              disabled={p.busy.busy || !isMt6890Connected}
+                              onClick={() => p.onSetWifi5g(act)}
+                              className={`rounded-md px-2.5 py-0.5 cursor-pointer disabled:opacity-40 ${
+                                isAct
+                                  ? act === "up"
+                                    ? "bg-[#238636] text-white"
+                                    : "bg-[var(--bg-off-pill)] text-[var(--text-strong)]"
+                                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                              }`}
+                            >
+                              {act === "up" ? t("on") : t("off")}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <Tip title={t("tipBandSweepTitle")} body={t("tipBandSweepBody")}>
+                      <button
+                        type="button"
+                        disabled={p.busy.busy || !isMt6890Connected}
+                        onClick={() => p.onSweep(t("confirmSweepTitle"), t("confirmSweepBody"), t("startSweep"))}
+                        className="flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-btn)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-btn-hover)] disabled:opacity-40 cursor-pointer"
+                      >
+                        <Radar className="h-3.5 w-3.5 text-[var(--text-purple)]" />
+                        {t("bandSweep")}
+                      </button>
+                    </Tip>
+                    <Tip title={t("tipAimModeTitle")} body={t("tipAimModeBody")}>
+                      <button
+                        type="button"
+                        disabled={p.busy.busy}
+                        onClick={p.onToggleAim}
+                        className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold cursor-pointer disabled:opacity-40 ${
+                          p.aimActive
+                            ? "border-[#388bfd] bg-[#1f6feb] text-white"
+                            : "border-[var(--border)] bg-[var(--bg-btn)] text-[var(--text-primary)] hover:bg-[var(--bg-btn-hover)]"
+                        }`}
+                      >
+                        <Crosshair className="h-3.5 w-3.5" />
+                        {t("aimLabel")}
+                      </button>
+                    </Tip>
+                    {p.busy.can_stop && (
+                      <button
+                        type="button"
+                        onClick={p.onStop}
+                        className="flex items-center gap-1 rounded-lg border border-[#f85149]/40 bg-[#f85149]/15 px-2.5 py-1.5 text-[11px] font-semibold text-[var(--text-danger)] cursor-pointer"
+                      >
+                        <Square className="h-3 w-3 fill-current" />
+                        {t("stop")}
+                      </button>
+                    )}
+                  </div>
+                </section>
+
+                {p.aimActive && (
+                  <AimModeBar
+                    target={p.settings.aim_target}
+                    data={p.aimData}
+                    onChangeTarget={p.onChangeAimTarget}
+                    onResetPeak={p.onResetAimPeak}
+                  />
+                )}
+              </>
+            )}
+          </>
         )}
       </main>
 
-      {p.showHistory && (
-        <HistoryModal
-          data={p.historyData}
-          loading={p.historyLoading}
-          secondaryLabel={p.settings.secondary_ping_label}
-          onRefresh={p.onOpenHistory}
-          onClose={p.onCloseHistory}
-        />
-      )}
       {p.showClients && (
         <ClientsModal
           clients={p.telemetry?.clients ?? []}
@@ -1101,10 +1545,15 @@ function AppView(p: ViewProps) {
       )}
       {p.showSettings && (
         <SettingsModal
-          info={p.secretsInfo ?? FALLBACK_SECRETS_INFO}
+          info={p.secretsInfo}
+          drivers={p.drivers}
           settings={p.settings}
+          initialSection={p.settingsSection}
           onSavingChange={p.onSavingSettingsChange}
-          onSave={p.onSaveAllSettings}
+          onSaveSettings={p.onSaveSettings}
+          onSaveProfile={p.onSaveProfile}
+          onDeleteProfile={p.onDeleteProfile}
+          onSetActiveProfile={p.onSetActiveProfile}
           onClose={p.onCloseSettings}
         />
       )}

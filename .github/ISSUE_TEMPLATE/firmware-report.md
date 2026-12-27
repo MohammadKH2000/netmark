@@ -1,12 +1,12 @@
 ---
 name: Firmware / Modem Compatibility Report
-about: Report another Jointelly / MT6890 firmware version or ubus schema quirk
+about: Report another modem model (e.g. Jointelly MT6890, ZLT X28) or firmware compatibility quirk in NetMark
 title: "[Firmware] "
 labels: compatibility
 ---
 
 ### Hardware & Firmware
-- **Modem Model / Branding:** (e.g. Jointelly MT6890 / operator variant)
+- **Modem Model / Branding:** (e.g. Jointelly MT6890 / ZLT X28 / operator variant)
 - **Firmware Version:** (from Web UI System Info)
 - **OS & App Version:** (e.g. Windows 11, v1.0.0)
 

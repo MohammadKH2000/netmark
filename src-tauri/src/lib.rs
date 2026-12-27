@@ -2,15 +2,27 @@
 
 pub mod adb;
 pub mod config;
+pub mod diagnostics;
 pub mod history;
+pub mod modem;
+pub mod monitor;
 pub mod network;
 pub mod platform;
 pub mod state;
 pub mod tray;
 pub mod ubus;
 
-use crate::config::{rat_label, validate_modem_ip, validate_proxy_url, AppSettings, SecretsPublicInfo};
+use crate::config::{
+    rat_label, validate_modem_ip, validate_proxy_url, AppSettings, ModemDriverKind,
+    ModemProfileInput, SecretsPublicInfo,
+};
+use crate::diagnostics::{
+    DiagnosticVerdict, QuickTestResultEvent, WifiScanOnlyResult,
+};
 use crate::history::HistoryPayload;
+use crate::modem::DriverMeta;
+use crate::monitor::LagIncident;
+use crate::platform::PcLinkInfo;
 use crate::state::{
     AimUpdateEvent, AppState, AppWatchEvent, AppWatchTransition, BusyStateEvent, PingSampleEvent,
     TelemetryPayload, TrayHandles,
@@ -33,7 +45,14 @@ pub struct InitPayload {
     pub settings: AppSettings,
     pub startup_enabled: bool,
     pub secrets_info: SecretsPublicInfo,
+    pub drivers: Vec<DriverMeta>,
+    pub pc_link: Option<PcLinkInfo>,
+    pub gateway_ip: Option<String>,
     pub telemetry: Option<TelemetryPayload>,
+    pub last_wifi_scan: Option<WifiScanOnlyResult>,
+    pub last_quick_result: Option<QuickTestResultEvent>,
+    pub verdicts: Vec<DiagnosticVerdict>,
+    pub incidents_count: usize,
     pub busy: BusyStateEvent,
     pub app_watch_state: AppWatchEvent,
     pub aim_active: bool,
@@ -201,15 +220,23 @@ async fn update_tray_icon(app: &AppHandle, st: &Arc<AppState>, color: &str, bars
     let _ = tray.set_tooltip(Some(tooltip));
 }
 
-type BuiltTrayMenu = (Menu<Wry>, CheckMenuItem<Wry>, Vec<MenuItem<Wry>>);
+type BuiltTrayMenu = (Menu<Wry>, CheckMenuItem<Wry>, CheckMenuItem<Wry>, Vec<MenuItem<Wry>>);
 
 fn build_tray_menu(
     app: &AppHandle,
     settings: &AppSettings,
     busy: bool,
 ) -> tauri::Result<BuiltTrayMenu> {
-    let show_item = MenuItem::with_id(app, "show", "Show / Hide Window", true, None::<&str>)?;
+    let show_item = MenuItem::with_id(app, "show", "Open NetMark", true, None::<&str>)?;
     let refresh_item = MenuItem::with_id(app, "refresh", "Refresh Status", !busy, None::<&str>)?;
+    let lag_monitor_item = CheckMenuItem::with_id(
+        app,
+        "lag_monitor",
+        "Background Monitor",
+        true,
+        settings.lag_monitor_enabled,
+        None::<&str>,
+    )?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let p_auto4g = MenuItem::with_id(app, "preset_auto4g", "Auto 4G (FULL)", !busy, None::<&str>)?;
 
@@ -225,7 +252,7 @@ fn build_tray_menu(
     }
 
     let sep2 = PredefinedMenuItem::separator(app)?;
-    let tether_item = MenuItem::with_id(app, "tether", "Enable USB Phone Tether (ADB)", !busy, None::<&str>)?;
+    let tether_item = MenuItem::with_id(app, "tether", "Enable USB Phone Tether", !busy, None::<&str>)?;
 
     let has_watch_proc = !settings.app_watch_process.trim().is_empty();
     let watch_lbl = if has_watch_proc {
@@ -244,9 +271,9 @@ fn build_tray_menu(
 
     let webui_item = MenuItem::with_id(app, "webui", "Open Modem Web UI", true, None::<&str>)?;
     let sep3 = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItem::with_id(app, "quit", "Quit Jointelly MT6890 Control", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit NetMark", true, None::<&str>)?;
 
-    let mut refs: Vec<&dyn IsMenuItem<Wry>> = vec![&show_item, &refresh_item, &sep1, &p_auto4g];
+    let mut refs: Vec<&dyn IsMenuItem<Wry>> = vec![&show_item, &refresh_item, &lag_monitor_item, &sep1, &p_auto4g];
     for ci in &custom_items {
         refs.push(ci);
     }
@@ -260,7 +287,7 @@ fn build_tray_menu(
     let menu = Menu::with_items(app, &refs)?;
     let mut busy_items = vec![refresh_item, p_auto4g, tether_item];
     busy_items.extend(custom_items);
-    Ok((menu, app_watch_item, busy_items))
+    Ok((menu, lag_monitor_item, app_watch_item, busy_items))
 }
 
 async fn rebuild_tray_menu(app: &AppHandle, st: &Arc<AppState>) {
@@ -269,11 +296,12 @@ async fn rebuild_tray_menu(app: &AppHandle, st: &Arc<AppState>) {
     };
     let settings = st.settings.read().await.clone();
     let busy = st.flags.lock().await.busy;
-    if let Ok((menu, app_watch_item, busy_items)) = build_tray_menu(app, &settings, busy) {
+    if let Ok((menu, lag_monitor_item, app_watch_item, busy_items)) = build_tray_menu(app, &settings, busy) {
         if tray.set_menu(Some(menu)).is_ok() {
             let mut guard = st.tray_handles.lock().await;
             let last_sig = guard.as_ref().and_then(|g| g.last_icon_sig.clone());
             *guard = Some(TrayHandles {
+                lag_monitor_item,
                 app_watch_item,
                 busy_items,
                 last_icon_sig: last_sig,
@@ -315,7 +343,7 @@ fn show_or_create_main_window(app: &AppHandle, st: &Arc<AppState>) {
         .map(|s| s.theme.clone())
         .unwrap_or_else(|_| "system".to_string());
     let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-        .title("Jointelly MT6890 Control")
+        .title("NetMark")
         .inner_size(1120.0, 820.0)
         .min_inner_size(860.0, 640.0)
         .center()
@@ -383,12 +411,88 @@ async fn perform_refresh(app: AppHandle, st: Arc<AppState>, mut silent: bool) {
 
         // Silent 5s refreshes use 20s cached PcLinkInfo to avoid spawning PowerShell constantly.
         let pc_age = if silent { 20 } else { 0 };
-        let (pc, phone, snap_res) = tokio::join!(
+        let (active_driver, has_creds, modem_ip) = {
+            let store = st.modems.read().await;
+            let active = store.active_profile();
+            let drv = active.map(|p| p.driver);
+            let sec = st.secrets.read().await;
+            (drv, sec.has_credentials(), sec.modem_ip.clone())
+        };
+        let can_poll_mt6890 = active_driver == Some(ModemDriverKind::JointellyMt6890) && has_creds;
+
+        let (pc, gw_ip, phone) = tokio::join!(
             platform::get_pc_link_info_cached(pc_age),
+            platform::get_default_gateway_ip(),
             adb::query_adb_phone_info(),
-            st.ubus.get_modem_snapshot(true),
         );
-        let modem_ip = st.ubus.modem_ip().await;
+        *st.last_pc_link.lock().await = Some(pc.clone());
+        *st.last_gateway_ip.lock().await = gw_ip.clone();
+        let _ = app.emit("pc-link-update", &pc);
+
+        if !can_poll_mt6890 {
+            let status_str = match active_driver {
+                None => "not_configured",
+                Some(ModemDriverKind::JointellyMt6890) => "auth_required",
+                Some(ModemDriverKind::ZltX28) => "unsupported",
+                Some(ModemDriverKind::GenericRouter) => "generic",
+            };
+            let payload = TelemetryPayload {
+                status: status_str.to_string(),
+                error_msg: None,
+                updated_at: Local::now().format("%H:%M").to_string(),
+                rf: Default::default(),
+                rat_mode: "?".into(),
+                rat_label: "—".into(),
+                lock: Default::default(),
+                lock_display: "—".into(),
+                has_modem_state: false,
+                wanstat: String::new(),
+                pc_link: pc.clone(),
+                pc_router_rssi_dbm: None,
+                phone,
+                wifi_2g_channel: "?".into(),
+                wifi_5g_state: "?".into(),
+                clients: Vec::new(),
+                partial_errors: Default::default(),
+                modem_ip: if active_driver.is_some() { modem_ip } else { gw_ip.unwrap_or_default() },
+            };
+            {
+                let mut c = st.cached.lock().await;
+                c.has_state = false;
+                c.cur_link_type = pc.link_type.clone();
+                c.cur_is_usb_tether = pc.is_usb_tether;
+                c.last_telemetry = Some(payload.clone());
+                c.refresh_in_flight = false;
+            }
+            let _ = app.emit("telemetry-update", &payload);
+            let lag_on = st.settings.read().await.lag_monitor_enabled;
+            if !lag_on {
+                update_tray_icon(&app, &st, "#1f6feb", 3, "NetMark — Ready").await;
+            }
+            if !st.flags.lock().await.busy {
+                emit_busy_state(&app, &st, false, "Ready", "#3fb950", "", false).await;
+            }
+            let next_loud = {
+                let mut c = st.cached.lock().await;
+                if c.refresh_queued {
+                    c.refresh_queued = false;
+                    let loud = c.refresh_queued_loud;
+                    c.refresh_queued_loud = false;
+                    Some(loud)
+                } else {
+                    None
+                }
+            };
+            if let Some(loud) = next_loud {
+                if !st.flags.lock().await.busy {
+                    silent = !loud;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        let snap_res = st.ubus.get_modem_snapshot(true).await;
 
         match snap_res {
             Ok(snap) => {
@@ -549,7 +653,7 @@ async fn perform_refresh(app: AppHandle, st: Arc<AppState>, mut silent: bool) {
                         let sinr_s = rf.sinr_db.map(|v| format!("{v:+.1} dB")).unwrap_or_else(|| "—".into());
                         let wan_note = if wan_down { " | NO WAN" } else { "" };
                         let tip = format!(
-                            "Jointelly MT6890 Control — {} ({rsrp_s}, SINR {sinr_s}){wan_note}\nLock: {lock_display} | Clients: {} | Updated {updated_at}",
+                            "NetMark — {} ({rsrp_s}, SINR {sinr_s}){wan_note}\nLock: {lock_display} | Clients: {} | Updated {updated_at}",
                             if rf.combo_band.is_empty() { "?" } else { &rf.combo_band },
                             clients.len()
                         );
@@ -635,12 +739,16 @@ async fn perform_refresh(app: AppHandle, st: Arc<AppState>, mut silent: bool) {
                     if let Some(p) = maybe_payload {
                         let _ = app.emit("telemetry-update", &p);
                     }
-                    if is_auth {
-                        emit_busy_state(&app, &st, false, "Auth Required", "#d29922", "", false).await;
-                        update_tray_icon(&app, &st, "#d29922", 0, "Jointelly MT6890 Control — Auth Required").await;
-                    } else {
-                        emit_busy_state(&app, &st, false, "Modem Offline", "#f85149", "", false).await;
-                        update_tray_icon(&app, &st, "#f85149", 0, "Jointelly MT6890 Control — Modem Offline").await;
+                    // Keep header status calm for universal users; Modem tab shows auth/offline detail.
+                    let lag_on = st.settings.read().await.lag_monitor_enabled;
+                    emit_busy_state(&app, &st, false, "Ready", "#3fb950", "", false).await;
+                    if !lag_on {
+                        let tip = if is_auth {
+                            "NetMark — Ready (Modem login needed)"
+                        } else {
+                            "NetMark — Ready"
+                        };
+                        update_tray_icon(&app, &st, "#1f6feb", 3, tip).await;
                     }
                 }
             }
@@ -841,17 +949,34 @@ async fn enable_phone_tether_internal(app: AppHandle, st: Arc<AppState>) -> Resu
 #[tauri::command]
 async fn get_init(state: State<'_, Arc<AppState>>) -> Result<InitPayload, String> {
     let settings = state.settings.read().await.clone();
+    let store = state.modems.read().await.clone();
     let secrets = state.secrets.read().await.clone();
+    let pc_link = state.last_pc_link.lock().await.clone();
+    let gateway_ip = state.last_gateway_ip.lock().await.clone();
     let telemetry = state.cached.lock().await.last_telemetry.clone();
+    let last_wifi_scan = state.last_wifi_scan.lock().await.clone();
+    let last_quick_result = state.last_quick_result.lock().await.clone();
+    let verdicts = state.last_verdicts.lock().await.clone();
     let busy = state.last_busy.lock().await.clone();
     let app_watch_state = state.last_app_watch.lock().await.clone();
     let logs = state.logs.lock().await.iter().cloned().collect();
     let aim_active = state.aim_active.load(Ordering::Acquire);
+    let paths = state.paths.clone();
+    let incidents_count = tokio::task::spawn_blocking(move || monitor::load_incidents(&paths).len())
+        .await
+        .unwrap_or(0);
     Ok(InitPayload {
         settings,
         startup_enabled: platform::get_startup_enabled(),
-        secrets_info: SecretsPublicInfo::from_secrets(&secrets, &state.paths),
+        secrets_info: SecretsPublicInfo::from_store(&store, &secrets, &state.paths),
+        drivers: modem::available_drivers(),
+        pc_link,
+        gateway_ip,
         telemetry,
+        last_wifi_scan,
+        last_quick_result,
+        verdicts,
+        incidents_count,
         busy,
         app_watch_state,
         aim_active,
@@ -882,12 +1007,13 @@ async fn update_settings(
     settings.secondary_ping_ip = valid_sec_ip;
     settings.sanitize();
 
-    let (prev_watch, prev_proc, prev_presets) = {
+    let (prev_watch, prev_proc, prev_presets, prev_lag) = {
         let cur = state.settings.read().await;
         (
             cur.app_watch_enabled,
             cur.app_watch_process.clone(),
             cur.custom_presets.clone(),
+            cur.lag_monitor_enabled,
         )
     };
     *state.settings.write().await = settings.clone();
@@ -897,6 +1023,10 @@ async fn update_settings(
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
+
+    if prev_lag != settings.lag_monitor_enabled {
+        sync_lag_monitor_state(&app, state.inner(), settings.lag_monitor_enabled).await;
+    }
 
     if prev_watch != settings.app_watch_enabled || prev_proc != settings.app_watch_process {
         if !settings.app_watch_enabled || prev_proc != settings.app_watch_process {
@@ -935,12 +1065,135 @@ async fn test_modem_connection(
     modem_ip: String,
     modem_user: String,
     modem_pass: Option<String>,
+    driver: Option<ModemDriverKind>,
+    profile_id: Option<String>,
 ) -> Result<TestConnectionResult, String> {
     let effective_pass = match modem_pass {
         Some(p) if !p.is_empty() => p,
-        _ => state.secrets.read().await.modem_pass.clone(),
+        _ => {
+            let store = state.modems.read().await;
+            if let Some(pid) = profile_id.as_deref().filter(|s| !s.is_empty()) {
+                store
+                    .find_profile(pid)
+                    .map(|p| p.password.clone())
+                    .unwrap_or_default()
+            } else {
+                state.secrets.read().await.modem_pass.clone()
+            }
+        }
     };
-    Ok(ubus::test_connection_readonly(&modem_ip, &modem_user, &effective_pass).await)
+    let effective_driver = driver.unwrap_or(ModemDriverKind::JointellyMt6890);
+    Ok(modem::test_profile_connection(effective_driver, &modem_ip, &modem_user, &effective_pass).await)
+}
+
+#[tauri::command]
+async fn save_modem_profile(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    profile: ModemProfileInput,
+    set_active: bool,
+) -> Result<SecretsPublicInfo, String> {
+    let (store_copy, active_secrets, saved_name) = {
+        let mut store = state.modems.write().await;
+        let saved = store.upsert_profile(profile, set_active)?;
+        (store.clone(), store.effective_active_secrets(), saved.name)
+    };
+    let paths = state.paths.clone();
+    let to_save = store_copy.clone();
+    let acl_warn = tokio::task::spawn_blocking(move || to_save.save(&paths))
+        .await
+        .map_err(|e| e.to_string())??;
+
+    *state.secrets.write().await = active_secrets.clone();
+    state.ubus.invalidate().await;
+    state.cached.lock().await.refresh_epoch += 1;
+    state.cached.lock().await.has_state = false;
+
+    if active_secrets.modem_proxy.is_empty() {
+        let mut s = state.settings.write().await;
+        if s.with_proxy {
+            s.with_proxy = false;
+            let s_copy = s.clone();
+            let p_copy = state.paths.clone();
+            let _ = tokio::task::spawn_blocking(move || s_copy.save(&p_copy)).await;
+        }
+    }
+
+    emit_log(&app, state.inner(), format!("Saved modem profile '{saved_name}'."));
+    if let Some(w) = acl_warn {
+        emit_log(&app, state.inner(), format!("[tech] {w}"));
+    }
+
+    let app2 = app.clone();
+    let st2 = state.inner().clone();
+    tokio::spawn(async move {
+        perform_refresh(app2, st2, false).await;
+    });
+    Ok(SecretsPublicInfo::from_store(&store_copy, &active_secrets, &state.paths))
+}
+
+#[tauri::command]
+async fn delete_modem_profile(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    profile_id: String,
+) -> Result<SecretsPublicInfo, String> {
+    let (store_copy, active_secrets, removed) = {
+        let mut store = state.modems.write().await;
+        let rem = store.delete_profile(&profile_id);
+        (store.clone(), store.effective_active_secrets(), rem)
+    };
+    if removed {
+        let paths = state.paths.clone();
+        let to_save = store_copy.clone();
+        tokio::task::spawn_blocking(move || to_save.save(&paths))
+            .await
+            .map_err(|e| e.to_string())??;
+        *state.secrets.write().await = active_secrets.clone();
+        state.ubus.invalidate().await;
+        state.cached.lock().await.refresh_epoch += 1;
+        state.cached.lock().await.has_state = false;
+        emit_log(&app, state.inner(), "Deleted saved modem profile.");
+        let app2 = app.clone();
+        let st2 = state.inner().clone();
+        tokio::spawn(async move {
+            perform_refresh(app2, st2, true).await;
+        });
+    }
+    Ok(SecretsPublicInfo::from_store(&store_copy, &active_secrets, &state.paths))
+}
+
+#[tauri::command]
+async fn set_active_modem_profile(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    profile_id: String,
+) -> Result<SecretsPublicInfo, String> {
+    let (store_copy, active_secrets, name) = {
+        let mut store = state.modems.write().await;
+        let Some(p) = store.find_profile(&profile_id) else {
+            return Err("Modem profile not found.".into());
+        };
+        let nm = p.name.clone();
+        store.active_profile_id = Some(profile_id);
+        (store.clone(), store.effective_active_secrets(), nm)
+    };
+    let paths = state.paths.clone();
+    let to_save = store_copy.clone();
+    tokio::task::spawn_blocking(move || to_save.save(&paths))
+        .await
+        .map_err(|e| e.to_string())??;
+    *state.secrets.write().await = active_secrets.clone();
+    state.ubus.invalidate().await;
+    state.cached.lock().await.refresh_epoch += 1;
+    state.cached.lock().await.has_state = false;
+    emit_log(&app, state.inner(), format!("Switched active modem to '{name}'."));
+    let app2 = app.clone();
+    let st2 = state.inner().clone();
+    tokio::spawn(async move {
+        perform_refresh(app2, st2, false).await;
+    });
+    Ok(SecretsPublicInfo::from_store(&store_copy, &active_secrets, &state.paths))
 }
 
 #[tauri::command]
@@ -954,28 +1207,42 @@ async fn save_credentials(
 ) -> Result<SecretsPublicInfo, String> {
     let valid_ip = validate_modem_ip(&modem_ip)?;
     let valid_proxy = validate_proxy_url(&modem_proxy)?;
-    let updated = {
-        let cur = state.secrets.read().await;
-        let mut next = cur.clone();
-        next.modem_ip = valid_ip;
-        next.modem_user = modem_user.trim().to_string();
-        if let Some(p) = modem_pass {
-            if !p.is_empty() {
-                next.modem_pass = p;
+    let clean_user = modem_user.trim().to_string();
+    let (store_copy, updated) = {
+        let mut store = state.modems.write().await;
+        if let Some(active) = store.active_profile_mut() {
+            active.host = valid_ip;
+            active.username = clean_user;
+            if let Some(p) = modem_pass {
+                if !p.is_empty() {
+                    active.password = p;
+                }
             }
+            active.proxy_url = valid_proxy;
+        } else {
+            let p = config::ModemProfile {
+                id: "default".to_string(),
+                name: "Jointelly MT6890".to_string(),
+                driver: ModemDriverKind::JointellyMt6890,
+                host: valid_ip,
+                username: clean_user,
+                password: modem_pass.unwrap_or_default(),
+                proxy_url: valid_proxy,
+                enabled: true,
+            };
+            store.active_profile_id = Some(p.id.clone());
+            store.profiles.push(p);
         }
-        next.modem_proxy = valid_proxy;
-        next
+        (store.clone(), store.effective_active_secrets())
     };
 
     let paths = state.paths.clone();
-    let to_save = updated.clone();
+    let to_save = store_copy.clone();
     let acl_warn = tokio::task::spawn_blocking(move || to_save.save(&paths))
         .await
         .map_err(|e| e.to_string())??;
 
     *state.secrets.write().await = updated.clone();
-    // If proxy was cleared, disable with_proxy so checkbox stays consistent.
     if updated.modem_proxy.is_empty() {
         let mut s = state.settings.write().await;
         if s.with_proxy {
@@ -988,9 +1255,9 @@ async fn save_credentials(
     state.ubus.invalidate().await;
     state.cached.lock().await.refresh_epoch += 1;
 
-    emit_log(&app, state.inner(), "Saved modem credentials to local secrets.json.");
+    emit_log(&app, state.inner(), "Saved modem login details locally.");
     if let Some(w) = acl_warn {
-        emit_log(&app, state.inner(), format!("[warn] {w}"));
+        emit_log(&app, state.inner(), format!("[tech] {w}"));
     }
 
     let app2 = app.clone();
@@ -998,7 +1265,7 @@ async fn save_credentials(
     tokio::spawn(async move {
         perform_refresh(app2, st2, false).await;
     });
-    Ok(SecretsPublicInfo::from_secrets(&updated, &state.paths))
+    Ok(SecretsPublicInfo::from_store(&store_copy, &updated, &state.paths))
 }
 
 #[tauri::command]
@@ -1006,35 +1273,59 @@ async fn save_all_settings(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     mut settings: AppSettings,
-    modem_ip: String,
-    modem_user: String,
+    modem_ip: Option<String>,
+    modem_user: Option<String>,
     modem_pass: Option<String>,
-    modem_proxy: String,
+    modem_proxy: Option<String>,
 ) -> Result<SaveAllSettingsResult, String> {
-    // Validate ALL fields before writing either file so a validation error leaves zero partial state.
     let valid_sec_ip = validate_modem_ip(&settings.secondary_ping_ip)?;
-    let valid_ip = validate_modem_ip(&modem_ip)?;
-    let valid_proxy = validate_proxy_url(&modem_proxy)?;
-    let clean_user = modem_user.trim().to_string();
-    let new_pass = modem_pass.filter(|p| !p.is_empty());
+    settings.secondary_ping_ip = valid_sec_ip;
 
-    let (cred_changed, updated_secrets) = {
-        let cur = state.secrets.read().await;
+    let (store_copy, updated_secrets, cred_changed) = if let (Some(ip_raw), Some(user_raw), Some(proxy_raw)) =
+        (modem_ip, modem_user, modem_proxy)
+    {
+        let valid_ip = validate_modem_ip(&ip_raw)?;
+        let valid_proxy = validate_proxy_url(&proxy_raw)?;
+        let clean_user = user_raw.trim().to_string();
+        let new_pass = modem_pass.filter(|p| !p.is_empty());
+
+        let mut store = state.modems.write().await;
+        let cur = store.effective_active_secrets();
         let changed = cur.modem_ip != valid_ip
             || cur.modem_user != clean_user
             || cur.modem_proxy != valid_proxy
             || new_pass.is_some();
-        let mut next = cur.clone();
-        next.modem_ip = valid_ip;
-        next.modem_user = clean_user;
-        if let Some(p) = new_pass {
-            next.modem_pass = p;
+        if changed {
+            if let Some(active) = store.active_profile_mut() {
+                active.host = valid_ip;
+                active.username = clean_user;
+                if let Some(p) = new_pass {
+                    active.password = p;
+                }
+                active.proxy_url = valid_proxy;
+            } else {
+                let p = config::ModemProfile {
+                    id: "default".to_string(),
+                    name: "Jointelly MT6890".to_string(),
+                    driver: ModemDriverKind::JointellyMt6890,
+                    host: valid_ip,
+                    username: clean_user,
+                    password: new_pass.unwrap_or_default(),
+                    proxy_url: valid_proxy,
+                    enabled: true,
+                };
+                store.active_profile_id = Some(p.id.clone());
+                store.profiles.push(p);
+            }
         }
-        next.modem_proxy = valid_proxy;
-        (changed, next)
+        let eff = store.effective_active_secrets();
+        (store.clone(), eff, changed)
+    } else {
+        let store = state.modems.read().await.clone();
+        let eff = store.effective_active_secrets();
+        (store, eff, false)
     };
 
-    settings.secondary_ping_ip = valid_sec_ip;
     if updated_secrets.modem_proxy.is_empty() {
         settings.with_proxy = false;
     }
@@ -1042,25 +1333,26 @@ async fn save_all_settings(
 
     if cred_changed {
         let paths = state.paths.clone();
-        let to_save = updated_secrets.clone();
+        let to_save = store_copy.clone();
         let acl_warn = tokio::task::spawn_blocking(move || to_save.save(&paths))
             .await
             .map_err(|e| e.to_string())??;
         *state.secrets.write().await = updated_secrets.clone();
         state.ubus.invalidate().await;
         state.cached.lock().await.refresh_epoch += 1;
-        emit_log(&app, state.inner(), "Saved modem credentials to local secrets.json.");
+        emit_log(&app, state.inner(), "Saved modem login details locally.");
         if let Some(w) = acl_warn {
-            emit_log(&app, state.inner(), format!("[warn] {w}"));
+            emit_log(&app, state.inner(), format!("[tech] {w}"));
         }
     }
 
-    let (prev_watch, prev_proc, prev_presets) = {
+    let (prev_watch, prev_proc, prev_presets, prev_lag) = {
         let cur = state.settings.read().await;
         (
             cur.app_watch_enabled,
             cur.app_watch_process.clone(),
             cur.custom_presets.clone(),
+            cur.lag_monitor_enabled,
         )
     };
     *state.settings.write().await = settings.clone();
@@ -1070,6 +1362,10 @@ async fn save_all_settings(
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
+
+    if prev_lag != settings.lag_monitor_enabled {
+        sync_lag_monitor_state(&app, state.inner(), settings.lag_monitor_enabled).await;
+    }
 
     if prev_watch != settings.app_watch_enabled || prev_proc != settings.app_watch_process {
         if !settings.app_watch_enabled || prev_proc != settings.app_watch_process {
@@ -1103,7 +1399,7 @@ async fn save_all_settings(
 
     Ok(SaveAllSettingsResult {
         settings,
-        secrets_info: SecretsPublicInfo::from_secrets(&updated_secrets, &state.paths),
+        secrets_info: SecretsPublicInfo::from_store(&store_copy, &updated_secrets, &state.paths),
     })
 }
 
@@ -1269,6 +1565,154 @@ async fn set_wifi_5g(
     Ok(())
 }
 
+async fn sync_lag_monitor_state(app: &AppHandle, st: &Arc<AppState>, enabled: bool) {
+    if let Some(ref th) = *st.tray_handles.lock().await {
+        let _ = th.lag_monitor_item.set_checked(enabled);
+    }
+    if !enabled {
+        st.lag_monitor.lock().await.reset();
+        update_tray_icon(app, st, "#1f6feb", 3, "NetMark — Ready").await;
+    } else {
+        update_tray_icon(app, st, "#2ea043", 3, "NetMark — Monitoring").await;
+    }
+    let _ = app.emit("lag-monitor-state", serde_json::json!({ "enabled": enabled }));
+}
+
+#[tauri::command]
+async fn set_lag_monitor(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let snapshot = {
+        let mut s = state.settings.write().await;
+        s.lag_monitor_enabled = enabled;
+        s.clone()
+    };
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || snapshot.save(&paths))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    sync_lag_monitor_state(&app, state.inner(), enabled).await;
+    emit_log(
+        &app,
+        state.inner(),
+        if enabled {
+            "Background lag monitor enabled (silent)."
+        } else {
+            "Background lag monitor stopped."
+        },
+    );
+    Ok(enabled)
+}
+
+#[tauri::command]
+async fn get_incidents(state: State<'_, Arc<AppState>>) -> Result<Vec<LagIncident>, String> {
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || monitor::load_incidents(&paths))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clear_incidents(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || monitor::clear_incidents(&paths))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn run_wifi_scan_only(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<WifiScanOnlyResult, String> {
+    let res = network::run_wifi_scan_only().await;
+    *state.last_wifi_scan.lock().await = Some(res.clone());
+    if !res.verdicts.is_empty() {
+        *state.last_verdicts.lock().await = res.verdicts.clone();
+        let _ = app.emit("verdicts-update", &res.verdicts);
+    }
+    let _ = app.emit("wifi-scan-result", &res);
+    Ok(res)
+}
+
+#[tauri::command]
+async fn get_shareable_report(
+    state: State<'_, Arc<AppState>>,
+    include_latest_wifi: bool,
+    include_latest_bench: bool,
+) -> Result<String, String> {
+    let paths = state.paths.clone();
+    let (hist, incidents) = tokio::task::spawn_blocking(move || {
+        (history::load_history(&paths), monitor::load_incidents(&paths))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let pc = match state.last_pc_link.lock().await.clone() {
+        Some(p) => p,
+        None => platform::get_pc_link_info_cached(10).await,
+    };
+    let wf_ssid = state
+        .last_wifi_scan
+        .lock()
+        .await
+        .as_ref()
+        .map(|s| s.interface.ssid.clone())
+        .unwrap_or_default();
+    let store = state.modems.read().await.clone();
+    let mut secret_list: Vec<String> = Vec::new();
+    if !wf_ssid.is_empty() {
+        secret_list.push(wf_ssid);
+    }
+    for p in &store.profiles {
+        if !p.username.is_empty() {
+            secret_list.push(p.username.clone());
+        }
+        if !p.password.is_empty() {
+            secret_list.push(p.password.clone());
+        }
+        if !p.proxy_url.is_empty() {
+            secret_list.push(p.proxy_url.clone());
+        }
+        if !p.host.is_empty() {
+            secret_list.push(p.host.clone());
+        }
+    }
+    let secret_refs: Vec<&str> = secret_list.iter().map(|s| s.as_str()).collect();
+    let latest_wifi = if include_latest_wifi {
+        hist.wifi_checks.last()
+    } else {
+        None
+    };
+    let latest_bench = if include_latest_bench {
+        hist.benchmarks.last()
+    } else {
+        None
+    };
+    let os_name = if cfg!(windows) {
+        "Windows"
+    } else if cfg!(target_os = "linux") {
+        "Linux"
+    } else {
+        std::env::consts::OS
+    };
+    Ok(diagnostics::build_shareable_report(
+        diagnostics::ShareableReportInput {
+            app_version: env!("CARGO_PKG_VERSION"),
+            os_name,
+            link_type: &pc.link_type,
+            link_speed: &pc.speed,
+            latest_wifi,
+            latest_bench,
+            incidents: &incidents,
+            sensitive_strings: &secret_refs,
+        },
+    ))
+}
+
 #[tauri::command]
 async fn run_quick_test(
     app: AppHandle,
@@ -1289,7 +1733,16 @@ async fn run_quick_test(
     }
     emit_aim_state(&app, &st, false);
     emit_busy_state(&app, &st, true, "Running Quick Test...", "#d29922", "quick", true).await;
-    let proxy_url = st.secrets.read().await.modem_proxy.clone();
+    let (proxy_url, can_modem, fallback_gw) = {
+        let store = st.modems.read().await;
+        let sec = st.secrets.read().await;
+        let drv = store.active_profile().map(|p| p.driver);
+        (
+            sec.modem_proxy.clone(),
+            drv == Some(ModemDriverKind::JointellyMt6890) && sec.has_credentials(),
+            store.active_profile().map(|p| p.host.clone()),
+        )
+    };
     let (sec_label, sec_ip) = {
         let s = st.settings.read().await;
         (s.secondary_ping_label.clone(), s.secondary_ping_ip.clone())
@@ -1298,8 +1751,10 @@ async fn run_quick_test(
     tokio::spawn(async move {
         let app_c = app.clone();
         let st_c = st.clone();
+        let ubus_opt = if can_modem { Some(&st.ubus) } else { None };
         let res = network::run_quick_test(
-            &st.ubus,
+            ubus_opt,
+            fallback_gw.as_deref(),
             &st.paths,
             if note.trim().is_empty() { "gui_quick" } else { note.trim() },
             &sec_label,
@@ -1318,7 +1773,14 @@ async fn run_quick_test(
         }
         st.cached.lock().await.refresh_epoch += 1;
         match res {
-            Ok(()) => emit_busy_state(&app, &st, false, "Connected", "#3fb950", "", false).await,
+            Ok(Some(ev)) => {
+                *st.last_quick_result.lock().await = Some(ev.clone());
+                *st.last_verdicts.lock().await = ev.verdicts.clone();
+                let _ = app.emit("quick-test-result", &ev);
+                let _ = app.emit("verdicts-update", &ev.verdicts);
+                emit_busy_state(&app, &st, false, "Ready", "#3fb950", "", false).await;
+            }
+            Ok(None) => emit_busy_state(&app, &st, false, "Ready", "#3fb950", "", false).await,
             Err(e) => {
                 emit_log(&app, &st, format!("[ERROR] {e}"));
                 emit_busy_state(&app, &st, false, "Error", "#f85149", "", false).await;
@@ -1344,11 +1806,28 @@ async fn run_wifi_check(app: AppHandle, state: State<'_, Arc<AppState>>) -> Resu
     }
     emit_aim_state(&app, &st, false);
     emit_busy_state(&app, &st, true, "Running Wi-Fi Check...", "#d29922", "wifi", true).await;
+    let (can_modem, fallback_gw) = {
+        let store = st.modems.read().await;
+        let sec = st.secrets.read().await;
+        let drv = store.active_profile().map(|p| p.driver);
+        (
+            drv == Some(ModemDriverKind::JointellyMt6890) && sec.has_credentials(),
+            store.active_profile().map(|p| p.host.clone()),
+        )
+    };
 
     tokio::spawn(async move {
         let app_c = app.clone();
         let st_c = st.clone();
-        let res = network::run_wifi_check(&st.ubus, &st.paths, &cancel, move |m| emit_log(&app_c, &st_c, m)).await;
+        let ubus_opt = if can_modem { Some(&st.ubus) } else { None };
+        let res = network::run_wifi_check(
+            ubus_opt,
+            fallback_gw.as_deref(),
+            &st.paths,
+            &cancel,
+            move |m| emit_log(&app_c, &st_c, m),
+        )
+        .await;
         {
             let mut f = st.flags.lock().await;
             f.busy = false;
@@ -1356,7 +1835,19 @@ async fn run_wifi_check(app: AppHandle, state: State<'_, Arc<AppState>>) -> Resu
             f.active_cancel = None;
         }
         match res {
-            Ok(()) => emit_busy_state(&app, &st, false, "Connected", "#3fb950", "", false).await,
+            Ok(Some(ev)) => {
+                *st.last_wifi_scan.lock().await = Some(WifiScanOnlyResult {
+                    timestamp: ev.timestamp.clone(),
+                    interface: ev.interface.clone(),
+                    channel_map: ev.channel_map.clone(),
+                    verdicts: ev.verdicts.clone(),
+                });
+                *st.last_verdicts.lock().await = ev.verdicts.clone();
+                let _ = app.emit("wifi-check-result", &ev);
+                let _ = app.emit("verdicts-update", &ev.verdicts);
+                emit_busy_state(&app, &st, false, "Ready", "#3fb950", "", false).await;
+            }
+            Ok(None) => emit_busy_state(&app, &st, false, "Ready", "#3fb950", "", false).await,
             Err(e) => {
                 emit_log(&app, &st, format!("[ERROR] {e}"));
                 emit_busy_state(&app, &st, false, "Error", "#f85149", "", false).await;
@@ -1504,7 +1995,17 @@ async fn open_data_folder(state: State<'_, Arc<AppState>>) -> Result<(), String>
 
 #[tauri::command]
 async fn open_modem_webui(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    let ip = state.ubus.modem_ip().await;
+    let active_host = state
+        .modems
+        .read()
+        .await
+        .active_profile()
+        .map(|p| p.host.clone());
+    let ip = if let Some(h) = active_host {
+        h
+    } else {
+        network::resolve_gateway_ip(None).await
+    };
     let url = format!("https://{ip}");
     app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
 }
@@ -1575,7 +2076,8 @@ fn spawn_background_loops(app: AppHandle, st: Arc<AppState>) {
                             });
                             continue;
                         }
-                        let gw_ip = st.ubus.modem_ip().await;
+                        let fallback_gw = st.modems.read().await.active_profile().map(|p| p.host.clone());
+                        let gw_ip = network::resolve_gateway_ip(fallback_gw.as_deref()).await;
                         let wan_ip = if target == "1.1.1.1" {
                             config::CF_IP.to_string()
                         } else if !sec_ip.is_empty() {
@@ -1712,6 +2214,63 @@ fn spawn_background_loops(app: AppHandle, st: Arc<AppState>) {
             }
         });
     }
+
+    // 5. On-demand Silent Lag Recorder (2s poll, zero OS popup notifications)
+    {
+        let app = app.clone();
+        let st = st.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                tokio::select! {
+                    _ = st.shutdown.cancelled() => break,
+                    _ = interval.tick() => {
+                        let enabled = st.settings.read().await.lag_monitor_enabled;
+                        if !enabled {
+                            continue;
+                        }
+                        if st.flags.lock().await.busy || st.aim_active.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let fallback_gw = st.modems.read().await.active_profile().map(|p| p.host.clone());
+                        let gw_ip = network::resolve_gateway_ip(fallback_gw.as_deref()).await;
+                        let (gw_ms, wan_ms, wf) = tokio::join!(
+                            platform::ping_once_ms(&gw_ip, 800),
+                            platform::ping_once_ms(config::CF_IP, 1000),
+                            platform::get_wifi_interface_info(),
+                        );
+                        let sample = monitor::MonitorSample {
+                            timestamp: monitor::now_iso_local(),
+                            gw_ms,
+                            wan_ms,
+                            wifi_connected: wf.connected,
+                            rssi_dbm: wf.rssi_dbm,
+                        };
+                        let (incidents, health) = {
+                            let mut mon = st.lag_monitor.lock().await;
+                            let inc = mon.push_sample(sample);
+                            (inc, mon.health_status())
+                        };
+                        for inc in incidents {
+                            let paths = st.paths.clone();
+                            let inc_c = inc.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                monitor::append_incident(&paths, &inc_c);
+                            })
+                            .await;
+                            let _ = app.emit("lag-incident", &inc);
+                        }
+                        let (color, bars, tip) = match health {
+                            "fault" => ("#f85149", 1u8, "NetMark — Monitoring (Connection issue)"),
+                            "warn" => ("#d29922", 2u8, "NetMark — Monitoring (Recent lag spike)"),
+                            _ => ("#2ea043", 3u8, "NetMark — Monitoring (Healthy)"),
+                        };
+                        update_tray_icon(&app, &st, color, bars, tip).await;
+                    }
+                }
+            }
+        });
+    }
 }
 
 async fn poll_and_emit_aim(app: &AppHandle, st: &Arc<AppState>, sel: &str, prefer_phone: bool) -> u64 {
@@ -1763,9 +2322,21 @@ async fn poll_and_emit_aim(app: &AppHandle, st: &Arc<AppState>, sel: &str, prefe
     }
 
     let use_phone_first = sel == "USB Phone" || (sel == "Auto" && prefer_phone);
-    let ue_fut = st.ubus.get_ue_data();
+    let can_modem = {
+        let store = st.modems.read().await;
+        let sec = st.secrets.read().await;
+        store.active_profile().map(|p| p.driver) == Some(ModemDriverKind::JointellyMt6890)
+            && sec.has_credentials()
+    };
+    let ue_fut = async {
+        if can_modem {
+            st.ubus.get_ue_data().await.ok()
+        } else {
+            None
+        }
+    };
 
-    let (kind, phone_opt, wf_opt, ue_res) = if use_phone_first {
+    let (kind, phone_opt, wf_opt, ue_opt) = if use_phone_first {
         let (ue, ph) = tokio::join!(ue_fut, adb::query_adb_phone_info());
         ("phone", Some(ph), None, ue)
     } else {
@@ -1778,20 +2349,7 @@ async fn poll_and_emit_aim(app: &AppHandle, st: &Arc<AppState>, sel: &str, prefe
         }
     };
 
-    let ue = match ue_res {
-        Ok(u) => u,
-        Err(e) => {
-            let _ = app.emit("aim-update", AimUpdateEvent {
-                kind: "error".into(),
-                message: Some(e.to_string()),
-                client_label: None, client_rssi: None, client_speed: None,
-                router_rssi: None, chains: Vec::new(), chains_raw: None,
-                asym_db: None, spread_db: None, peak_router: None, peak_client: None,
-                cell_rf: None, peak_rsrp: None, peak_sinr: None, color: "#f85149".into(),
-            });
-            return 1500;
-        }
-    };
+    let ue = ue_opt.unwrap_or(serde_json::Value::Null);
 
     let (client_label, client_rssi, client_speed, rc, src_key, next_ms) = if kind == "phone" {
         let ph = phone_opt.unwrap_or_default();
@@ -1853,7 +2411,7 @@ async fn poll_and_emit_aim(app: &AppHandle, st: &Arc<AppState>, sel: &str, prefe
         (p.router_rssi, p.client_rssi)
     };
 
-    let color = match router_rssi {
+    let color = match router_rssi.or_else(|| client_rssi.map(|v| v as f64)) {
         Some(r) if r >= -70.0 => "#3fb950",
         Some(r) if r >= -80.0 => "#d29922",
         _ => "#f85149",
@@ -1882,9 +2440,10 @@ async fn poll_and_emit_aim(app: &AppHandle, st: &Arc<AppState>, sel: &str, prefe
 
 fn setup_tray(app: &AppHandle, st: Arc<AppState>) -> tauri::Result<()> {
     let settings = tauri::async_runtime::block_on(async { st.settings.read().await.clone() });
-    let (menu, app_watch_item, busy_items) = build_tray_menu(app, &settings, false)?;
+    let (menu, lag_monitor_item, app_watch_item, busy_items) = build_tray_menu(app, &settings, false)?;
 
     let handles = TrayHandles {
+        lag_monitor_item,
         app_watch_item,
         busy_items,
         last_icon_sig: Some(("#1f6feb".to_string(), 3)),
@@ -1896,7 +2455,7 @@ fn setup_tray(app: &AppHandle, st: Arc<AppState>) -> tauri::Result<()> {
     let st_ev = st.clone();
     TrayIconBuilder::with_id("main-tray")
         .icon(tray::make_signal_icon("#1f6feb", 3))
-        .tooltip("Jointelly MT6890 Control — Connecting...")
+        .tooltip("NetMark — Ready")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_tray_icon_event(move |tray, event| {
@@ -1953,6 +2512,18 @@ fn setup_tray(app: &AppHandle, st: Arc<AppState>) -> tauri::Result<()> {
                 "tether" => {
                     tauri::async_runtime::spawn(async move {
                         let _ = enable_phone_tether_internal(app_c, st_c).await;
+                    });
+                }
+                "lag_monitor" => {
+                    tauri::async_runtime::spawn(async move {
+                        let (new_val, snapshot) = {
+                            let mut s = st_c.settings.write().await;
+                            s.lag_monitor_enabled = !s.lag_monitor_enabled;
+                            (s.lag_monitor_enabled, s.clone())
+                        };
+                        let paths = st_c.paths.clone();
+                        let _ = tokio::task::spawn_blocking(move || snapshot.save(&paths)).await;
+                        sync_lag_monitor_state(&app_c, &st_c, new_val).await;
                     });
                 }
                 "app_watch" => {
@@ -2054,6 +2625,9 @@ pub fn run() {
             update_settings,
             set_startup,
             test_modem_connection,
+            save_modem_profile,
+            delete_modem_profile,
+            set_active_modem_profile,
             save_credentials,
             save_all_settings,
             apply_preset,
@@ -2062,10 +2636,15 @@ pub fn run() {
             set_wifi_5g,
             run_quick_test,
             run_wifi_check,
+            run_wifi_scan_only,
             run_band_sweep,
             stop_active_task,
             set_aim_mode,
             reset_aim_peak,
+            set_lag_monitor,
+            get_incidents,
+            clear_incidents,
+            get_shareable_report,
             get_history,
             open_data_folder,
             open_modem_webui,
@@ -2504,6 +3083,278 @@ mod tests {
         assert!(!r2.ok);
         let r3 = ubus::test_connection_readonly("192.168.70.1", "Admin", "").await;
         assert!(!r3.ok);
+    }
+
+    #[test]
+    fn proc_net_route_parses_lowest_metric_default_gateway() {
+        let sample = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+eth0\t00000000\t0146A8C0\t0003\t0\t0\t200\t00000000\t0\t0\t0
+wlo1\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
+wlo1\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
+";
+        assert_eq!(platform::parse_proc_net_route(sample).as_deref(), Some("192.168.1.1"));
+        assert_eq!(platform::parse_proc_net_route("Iface\tDestination\n"), None);
+    }
+
+    #[test]
+    fn verdicts_and_channel_map_recommendations() {
+        let wf = platform::WifiInterfaceInfo {
+            connected: true,
+            band: "2.4 GHz".into(),
+            channel: Some(6),
+            rssi_dbm: Some(-81),
+            ..Default::default()
+        };
+        let scan = platform::build_wifi_scan_result(
+            vec![
+                platform::WifiNeighbor { bssid: "11:22:33:44:55:01".into(), channel: Some(6), signal_pct: Some(85), band: "2.4 GHz".into(), ..Default::default() },
+                platform::WifiNeighbor { bssid: "11:22:33:44:55:02".into(), channel: Some(6), signal_pct: Some(75), band: "2.4 GHz".into(), ..Default::default() },
+                platform::WifiNeighbor { bssid: "11:22:33:44:55:03".into(), channel: Some(5), signal_pct: Some(65), band: "2.4 GHz".into(), ..Default::default() },
+                platform::WifiNeighbor { bssid: "11:22:33:44:55:04".into(), channel: Some(1), signal_pct: Some(40), band: "2.4 GHz".into(), ..Default::default() },
+                platform::WifiNeighbor { bssid: "aa:bb:cc:dd:ee:05".into(), channel: Some(36), signal_pct: Some(70), band: "5 GHz".into(), ..Default::default() },
+            ],
+            "ff:ee:dd:cc:bb:aa",
+            Some(6),
+        );
+        let cmap = diagnostics::build_channel_map(&scan, &wf);
+        assert_eq!(cmap.band_2g.len(), 13);
+        assert!(cmap.band_2g.iter().find(|b| b.channel == 6).unwrap().is_current);
+        assert_eq!(cmap.recommended_2g.first().copied(), Some(11));
+        assert!(cmap.band_2g.iter().find(|b| b.channel == 11).unwrap().is_recommended);
+        assert!(cmap.band_5g.iter().any(|b| b.channel == 36 && b.ap_count == 1));
+
+        let ev = platform::WlanEventsSummary { disc: 4, ..Default::default() };
+        let verdicts = diagnostics::evaluate_wifi_verdicts(&wf, &scan, &ev, None, None, None);
+        assert!(verdicts.iter().any(|v| v.id == "weak_signal"));
+        assert!(verdicts.iter().any(|v| v.id == "channel_crowded"));
+        assert!(verdicts.iter().any(|v| v.id == "drops_frequent"));
+
+        let gw = network::PingStats { avg_ms: Some(3.0), loss_pct: 0.0, ..Default::default() };
+        let wan = network::PingStats { avg_ms: Some(45.0), loss_pct: 0.0, jitter_ms: Some(6.0), ..Default::default() };
+        let bv = diagnostics::evaluate_bench_verdicts(&gw, &wan, Some(180.0), Some(40.0), Some(4.0), Some(4.0), "D");
+        assert!(bv.iter().any(|v| v.id == "isp_bloat_high"));
+    }
+
+    #[test]
+    fn shareable_report_redacts_all_sensitive_fields() {
+        let report = diagnostics::build_shareable_report(diagnostics::ShareableReportInput {
+            app_version: "1.0.0",
+            os_name: "Windows",
+            link_type: "wifi",
+            link_speed: "72 Mbps",
+            latest_wifi: Some(&json!({
+                "wifi_channel": 11,
+                "wifi_pc_rssi_dbm": -64,
+                "wifi_rx_mbps": 72,
+                "wifi_tx_mbps": 72,
+                "gw_avg_ms": 2.4,
+                "gw_jitter_ms": 0.8,
+                "gw_loss_pct": 0.0,
+                "wifi_disc_24h": 0,
+                "ssid": "SecretHomeWifi",
+                "bssid": "e8:78:29:10:02:89"
+            })),
+            latest_bench: Some(&json!({
+                "dl_mbps": 45.2,
+                "ul_mbps": 18.4,
+                "bloat_grade": "A",
+                "gw_avg_ms": 2.1,
+                "cf_idle_avg_ms": 42.0,
+                "cf_idle_loss_pct": 0.0,
+                "dl_bloat_ms": 18,
+                "ul_bloat_ms": 24,
+                "note": "proxy http://127.0.0.1:2080 192.168.70.1 aa:bb:cc:dd:ee:ff SecretPass123"
+            })),
+            incidents: &[],
+            sensitive_strings: &["SecretHomeWifi", "SecretPass123", "http://127.0.0.1:2080"],
+        });
+        assert!(report.contains("NetMark v1.0.0"));
+        assert!(!report.contains("192.168.70.1"));
+        assert!(!report.contains("127.0.0.1:2080"));
+        assert!(!report.contains("SecretHomeWifi"));
+        assert!(!report.contains("SecretPass123"));
+        assert!(!report.contains("e8:78:29:10:02:89"));
+        assert!(!report.contains("aa:bb:cc:dd:ee:ff"));
+    }
+
+    #[test]
+    fn lag_monitor_classifies_drops_and_spikes() {
+        let mut mon = monitor::LagMonitorState::default();
+        for i in 0..8 {
+            let emitted = mon.push_sample(monitor::MonitorSample {
+                timestamp: format!("2026-12-27T12:00:{i:02}"),
+                gw_ms: Some(2),
+                wan_ms: Some(30),
+                wifi_connected: true,
+                rssi_dbm: Some(-60),
+            });
+            assert!(emitted.is_empty());
+        }
+        assert_eq!(mon.health_status(), "healthy");
+
+        // 2-sample WAN spike while GW stays 2ms -> ISP spike
+        assert!(mon.push_sample(monitor::MonitorSample {
+            timestamp: "2026-12-27T12:00:10".into(),
+            gw_ms: Some(2),
+            wan_ms: Some(210),
+            wifi_connected: true,
+            rssi_dbm: Some(-60),
+        }).is_empty());
+        assert!(mon.push_sample(monitor::MonitorSample {
+            timestamp: "2026-12-27T12:00:12".into(),
+            gw_ms: Some(2),
+            wan_ms: Some(250),
+            wifi_connected: true,
+            rssi_dbm: Some(-60),
+        }).is_empty());
+        let inc1 = mon.push_sample(monitor::MonitorSample {
+            timestamp: "2026-12-27T12:00:14".into(),
+            gw_ms: Some(2),
+            wan_ms: Some(32),
+            wifi_connected: true,
+            rssi_dbm: Some(-60),
+        });
+        assert_eq!(inc1.len(), 1);
+        assert_eq!(inc1[0].kind, "spike");
+        assert_eq!(inc1[0].cause, "isp");
+        assert_eq!(inc1[0].peak_ms, Some(250));
+
+        // 2-sample drop with GW failure -> local_wifi drop
+        assert!(mon.push_sample(monitor::MonitorSample {
+            timestamp: "2026-12-27T12:00:16".into(),
+            gw_ms: None,
+            wan_ms: None,
+            wifi_connected: true,
+            rssi_dbm: Some(-75),
+        }).is_empty());
+        assert!(mon.push_sample(monitor::MonitorSample {
+            timestamp: "2026-12-27T12:00:18".into(),
+            gw_ms: None,
+            wan_ms: None,
+            wifi_connected: true,
+            rssi_dbm: Some(-76),
+        }).is_empty());
+        let inc2 = mon.push_sample(monitor::MonitorSample {
+            timestamp: "2026-12-27T12:00:20".into(),
+            gw_ms: Some(3),
+            wan_ms: Some(31),
+            wifi_connected: true,
+            rssi_dbm: Some(-61),
+        });
+        assert_eq!(inc2.len(), 1);
+        assert_eq!(inc2[0].kind, "drop");
+        assert_eq!(inc2[0].cause, "local_wifi");
+
+        // Wi-Fi disconnect event
+        let inc3 = mon.push_sample(monitor::MonitorSample {
+            timestamp: "2026-12-27T12:00:22".into(),
+            gw_ms: None,
+            wan_ms: None,
+            wifi_connected: false,
+            rssi_dbm: None,
+        });
+        assert_eq!(inc3.len(), 1);
+        assert_eq!(inc3[0].kind, "wifi_disconnect");
+        assert_eq!(inc3[0].cause, "local_wifi");
+    }
+
+    #[test]
+    fn legacy_secrets_migrates_to_multi_modem_store_and_crud_works() {
+        let tmp_dir = std::env::temp_dir().join(format!("nm_modem_mig_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let paths = config::AppPaths {
+            secrets_json: tmp_dir.join("secrets.json"),
+            settings_json: tmp_dir.join("settings.json"),
+            history_json: tmp_dir.join("runs_history.json"),
+            history_jsonl: tmp_dir.join("runs_history.jsonl"),
+            history_csv: tmp_dir.join("runs_history.csv"),
+            incidents_jsonl: tmp_dir.join("incidents.jsonl"),
+            data_dir: tmp_dir.clone(),
+        };
+        let legacy = r#"{"MODEM_IP":"192.168.70.1","MODEM_USER":"Admin","MODEM_PASS":"s3cret!","MODEM_PROXY":"http://127.0.0.1:2080"}"#;
+        std::fs::write(&paths.secrets_json, legacy).unwrap();
+
+        let (mut store, migrated) = config::ModemsStore::load(&paths);
+        assert!(migrated);
+        assert_eq!(store.profiles.len(), 1);
+        assert_eq!(store.active_profile_id.as_deref(), Some("default"));
+        assert_eq!(store.profiles[0].host, "192.168.70.1");
+        assert_eq!(store.profiles[0].username, "Admin");
+        assert_eq!(store.profiles[0].password, "s3cret!");
+        assert_eq!(store.profiles[0].proxy_url, "http://127.0.0.1:2080");
+
+        // Reloading should NOT re-migrate
+        let (reloaded, migrated2) = config::ModemsStore::load(&paths);
+        assert!(!migrated2);
+        assert_eq!(reloaded.version, 2);
+        assert_eq!(reloaded.profiles.len(), 1);
+
+        // Add second modem profile (ZLT X28) and switch active
+        let p2 = store
+            .upsert_profile(
+                config::ModemProfileInput {
+                    id: None,
+                    name: "Office ZLT".into(),
+                    driver: config::ModemDriverKind::ZltX28,
+                    host: "192.168.1.1".into(),
+                    username: "admin".into(),
+                    password: Some("pw2".into()),
+                    clear_password: false,
+                    proxy_url: String::new(),
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(store.profiles.len(), 2);
+        assert_eq!(store.active_profile_id.as_deref(), Some(p2.id.as_str()));
+
+        // Edit without passing password keeps saved password
+        store
+            .upsert_profile(
+                config::ModemProfileInput {
+                    id: Some(p2.id.clone()),
+                    name: "Office ZLT 5G".into(),
+                    driver: config::ModemDriverKind::ZltX28,
+                    host: "192.168.1.1".into(),
+                    username: "admin".into(),
+                    password: None,
+                    clear_password: false,
+                    proxy_url: String::new(),
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(store.find_profile(&p2.id).unwrap().password, "pw2");
+        assert_eq!(store.find_profile(&p2.id).unwrap().name, "Office ZLT 5G");
+
+        // Delete active falls back to remaining profile
+        assert!(store.delete_profile(&p2.id));
+        assert_eq!(store.profiles.len(), 1);
+        assert_eq!(store.active_profile_id.as_deref(), Some("default"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn legacy_directory_migration_copies_missing_files_only() {
+        let base = std::env::temp_dir().join(format!("nm_dir_mig_{}", std::process::id()));
+        let src = base.join("old");
+        let dst = base.join("new");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("secrets.json"), "{\"v\":1}").unwrap();
+        std::fs::write(src.join("settings.json"), "{\"old\":true}").unwrap();
+        std::fs::write(dst.join("settings.json"), "{\"new\":true}").unwrap();
+
+        let copied = config::migrate_legacy_files(&src, &dst);
+        assert_eq!(copied, vec!["secrets.json"]);
+        assert_eq!(std::fs::read_to_string(dst.join("secrets.json")).unwrap(), "{\"v\":1}");
+        assert_eq!(std::fs::read_to_string(dst.join("settings.json")).unwrap(), "{\"new\":true}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

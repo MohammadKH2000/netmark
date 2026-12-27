@@ -1,5 +1,7 @@
 use crate::adb::AdbPhoneInfo;
-use crate::config::{canonical_band_list, AppPaths, AppSettings, ModemSecrets};
+use crate::config::{canonical_band_list, AppPaths, AppSettings, ModemSecrets, ModemsStore};
+use crate::diagnostics::{DiagnosticVerdict, QuickTestResultEvent, WifiScanOnlyResult};
+use crate::monitor::LagMonitorState;
 use crate::platform::PcLinkInfo;
 use crate::ubus::{CellLockState, CellularRf, RouterClient, UbusClient};
 use serde::{Deserialize, Serialize};
@@ -281,6 +283,7 @@ pub struct RuntimeFlags {
 }
 
 pub struct TrayHandles {
+    pub lag_monitor_item: CheckMenuItem<Wry>,
     pub app_watch_item: CheckMenuItem<Wry>,
     pub busy_items: Vec<MenuItem<Wry>>,
     pub last_icon_sig: Option<(String, u8)>,
@@ -288,6 +291,7 @@ pub struct TrayHandles {
 
 pub struct AppState {
     pub paths: AppPaths,
+    pub modems: Arc<RwLock<ModemsStore>>,
     pub secrets: Arc<RwLock<ModemSecrets>>,
     pub settings: Arc<RwLock<AppSettings>>,
     pub ubus: UbusClient,
@@ -295,6 +299,12 @@ pub struct AppState {
     pub flags: Arc<Mutex<RuntimeFlags>>,
     pub aim_peaks: Arc<Mutex<AimPeaks>>,
     pub app_watch: Arc<Mutex<AppWatchMachine>>,
+    pub lag_monitor: Arc<Mutex<LagMonitorState>>,
+    pub last_wifi_scan: Arc<Mutex<Option<WifiScanOnlyResult>>>,
+    pub last_quick_result: Arc<Mutex<Option<QuickTestResultEvent>>>,
+    pub last_verdicts: Arc<Mutex<Vec<DiagnosticVerdict>>>,
+    pub last_pc_link: Arc<Mutex<Option<PcLinkInfo>>>,
+    pub last_gateway_ip: Arc<Mutex<Option<String>>>,
     pub logs: Arc<Mutex<VecDeque<String>>>,
     pub last_busy: Arc<Mutex<BusyStateEvent>>,
     pub last_app_watch: Arc<Mutex<AppWatchEvent>>,
@@ -312,13 +322,17 @@ pub struct AppState {
 impl AppState {
     pub fn new(start_minimized: bool) -> Self {
         let paths = AppPaths::resolve();
-        let secrets = Arc::new(RwLock::new(ModemSecrets::load(&paths)));
+        let (store, _migrated) = ModemsStore::load(&paths);
+        let active_secrets = store.effective_active_secrets();
+        let modems = Arc::new(RwLock::new(store));
+        let secrets = Arc::new(RwLock::new(active_secrets));
         let settings_val = AppSettings::load(&paths);
         let watch_enabled = settings_val.app_watch_enabled && !settings_val.app_watch_process.is_empty();
         let settings = Arc::new(RwLock::new(settings_val));
         let ubus = UbusClient::new(secrets.clone(), paths.clone());
         Self {
             paths,
+            modems,
             secrets,
             settings,
             ubus,
@@ -331,11 +345,17 @@ impl AppState {
             flags: Arc::new(Mutex::new(RuntimeFlags::default())),
             aim_peaks: Arc::new(Mutex::new(AimPeaks::default())),
             app_watch: Arc::new(Mutex::new(AppWatchMachine::default())),
+            lag_monitor: Arc::new(Mutex::new(LagMonitorState::default())),
+            last_wifi_scan: Arc::new(Mutex::new(None)),
+            last_quick_result: Arc::new(Mutex::new(None)),
+            last_verdicts: Arc::new(Mutex::new(Vec::new())),
+            last_pc_link: Arc::new(Mutex::new(None)),
+            last_gateway_ip: Arc::new(Mutex::new(None)),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(400))),
             last_busy: Arc::new(Mutex::new(BusyStateEvent {
                 busy: false,
-                label: "Connecting...".into(),
-                color: "#d29922".into(),
+                label: "Ready".into(),
+                color: "#3fb950".into(),
                 mode: String::new(),
                 can_stop: false,
             })),

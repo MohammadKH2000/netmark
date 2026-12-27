@@ -1,14 +1,14 @@
 [package]
-name = "jointelly-mt6890-control"
+name = "netmark"
 version = "1.0.0"
-description = "Lightweight cross-platform desktop control & RF diagnostics app for Jointelly MT6890 5G/4G modems"
+description = "Lightweight cross-platform Wi-Fi & network diagnostics utility with optional multi-modem control"
 authors = ["Mohammad"]
 license = "MIT"
-repository = "https://github.com/MohammadKH2000/jointelly-mt6890-control"
+repository = "https://github.com/MohammadKH2000/netmark"
 edition = "2021"
 
 [lib]
-name = "jointelly_mt6890_control_lib"
+name = "netmark_lib"
 crate-type = ["rlib"]
 
 [build-dependencies]

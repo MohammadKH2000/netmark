@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho, ICMP_ECHO_REPLY,
+    GetBestRoute, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho, ICMP_ECHO_REPLY, MIB_IPFORWARDROW,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -26,7 +26,8 @@ use windows_sys::Win32::System::Registry::{
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RUN_REG_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const RUN_REG_NAME: &str = "ModemControl";
+const RUN_REG_NAME: &str = "NetMark";
+const LEGACY_RUN_REG_NAME: &str = "ModemControl";
 
 static PC_LINK_CACHE: OnceLock<Mutex<Option<(Instant, PcLinkInfo)>>> = OnceLock::new();
 
@@ -208,6 +209,9 @@ pub fn set_startup_enabled(enabled: bool) -> Result<(), String> {
                 Err(format!("RegDeleteValueW failed ({d_rc})"))
             }
         };
+        // Clean up legacy autostart key name when toggling NetMark autostart.
+        let legacy_name = wide_null(LEGACY_RUN_REG_NAME);
+        let _ = RegDeleteValueW(hkey, legacy_name.as_ptr());
         RegCloseKey(hkey);
         result
     }
@@ -362,6 +366,30 @@ pub async fn get_recent_wlan_events(hours: u32) -> WlanEventsSummary {
         fail: v.get("fail").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
         disc: v.get("disc").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
         recent,
+    }
+}
+
+/// Native Win32 `GetBestRoute` default gateway lookup (zero subprocess).
+pub async fn get_default_gateway_ip() -> Option<String> {
+    tokio::task::spawn_blocking(get_default_gateway_ip_sync)
+        .await
+        .ok()
+        .flatten()
+}
+
+fn get_default_gateway_ip_sync() -> Option<String> {
+    // Route toward 1.1.1.1 yields the active OS default gateway next hop.
+    let dest = u32::from_ne_bytes([1, 1, 1, 1]);
+    let mut row: MIB_IPFORWARDROW = unsafe { std::mem::zeroed() };
+    let rc = unsafe { GetBestRoute(dest, 0, &mut row) };
+    if rc != 0 {
+        return None;
+    }
+    let ip = Ipv4Addr::from(row.dwForwardNextHop.to_ne_bytes());
+    if ip.is_unspecified() {
+        None
+    } else {
+        Some(ip.to_string())
     }
 }
 

@@ -98,10 +98,36 @@ mod fallback {
     pub async fn get_wifi_interface_info() -> WifiInterfaceInfo { WifiInterfaceInfo::default() }
     pub async fn scan_wifi_networks(_active_bssid: &str, _active_channel: Option<u32>) -> WifiScanResult { WifiScanResult::default() }
     pub async fn get_recent_wlan_events(_hours: u32) -> WlanEventsSummary { WlanEventsSummary::default() }
+    pub async fn get_default_gateway_ip() -> Option<String> { None }
     pub fn open_folder(_path: &Path) -> Result<(), String> { Err("Unsupported OS".into()) }
 }
 #[cfg(not(any(windows, target_os = "linux")))]
 pub use fallback::*;
+
+/// Parse Linux `/proc/net/route` content to extract the IPv4 default gateway (destination `00000000`).
+pub fn parse_proc_net_route(content: &str) -> Option<String> {
+    let mut best: Option<(u32, String)> = None;
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 8 {
+            continue;
+        }
+        let dest = cols[1];
+        let gw_hex = cols[2];
+        let metric = cols[6].parse::<u32>().unwrap_or(u32::MAX);
+        if dest != "00000000" || gw_hex == "00000000" || gw_hex.len() != 8 {
+            continue;
+        }
+        if let Ok(raw) = u32::from_str_radix(gw_hex, 16) {
+            let bytes = raw.to_le_bytes();
+            let ip = format!("{}.{}.{}.{}", bytes[0], bytes[1], bytes[2], bytes[3]);
+            if ip != "0.0.0.0" && best.as_ref().map(|(m, _)| metric < *m).unwrap_or(true) {
+                best = Some((metric, ip));
+            }
+        }
+    }
+    best.map(|(_, ip)| ip)
+}
 
 fn re_cached(cell: &'static OnceLock<Regex>, pat: &'static str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pat).expect("valid static regex"))
