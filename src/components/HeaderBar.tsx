@@ -8,11 +8,11 @@ import {
   Wifi,
   Clock,
   Router,
-  Gauge,
 } from "lucide-react";
 import type { AppTab, BusyStateEvent, PcLinkInfo, TelemetryPayload } from "../types";
 import { useI18n } from "../i18n";
 import { BidiText } from "../utils/bidi";
+import { NetMarkLogo } from "./NetMarkLogo";
 import { Tip } from "./Tooltip";
 
 interface Props {
@@ -163,9 +163,7 @@ export function HeaderBar({
     <header className="relative z-30 flex shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg-header)] backdrop-blur-md">
       <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-[#2f81f7] to-[#1158c7] shadow-[0_2px_12px_rgba(31,111,235,0.4)]">
-            <Gauge className="h-4 w-4 text-white" strokeWidth={2.4} />
-          </div>
+          <NetMarkLogo className="h-7 w-7 shrink-0 drop-shadow-[0_2px_10px_rgba(31,111,235,0.42)]" />
           <div className="flex items-center gap-2.5 min-w-0">
             <h1 className="text-[15px] font-semibold tracking-tight text-[var(--text-strong)] whitespace-nowrap">
               <BidiText text={t("headerTitle")} />

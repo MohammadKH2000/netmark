@@ -166,7 +166,9 @@ fn emit_aim_state(app: &AppHandle, st: &Arc<AppState>, active: bool) {
 async fn emit_app_watch_state(app: &AppHandle, st: &Arc<AppState>, ev: AppWatchEvent) {
     *st.last_app_watch.lock().await = ev.clone();
     if let Some(ref th) = *st.tray_handles.lock().await {
-        let _ = th.app_watch_item.set_checked(ev.enabled);
+        if let Some(ref item) = th.app_watch_item {
+            let _ = item.set_checked(ev.enabled);
+        }
     }
     let _ = app.emit("app-watch-update", &ev);
 }
@@ -220,11 +222,12 @@ async fn update_tray_icon(app: &AppHandle, st: &Arc<AppState>, color: &str, bars
     let _ = tray.set_tooltip(Some(tooltip));
 }
 
-type BuiltTrayMenu = (Menu<Wry>, CheckMenuItem<Wry>, CheckMenuItem<Wry>, Vec<MenuItem<Wry>>);
+type BuiltTrayMenu = (Menu<Wry>, CheckMenuItem<Wry>, Option<CheckMenuItem<Wry>>, Vec<MenuItem<Wry>>);
 
 fn build_tray_menu(
     app: &AppHandle,
     settings: &AppSettings,
+    is_mt6890_active: bool,
     busy: bool,
 ) -> tauri::Result<BuiltTrayMenu> {
     let show_item = MenuItem::with_id(app, "show", "Open NetMark", true, None::<&str>)?;
@@ -238,56 +241,79 @@ fn build_tray_menu(
         None::<&str>,
     )?;
     let sep1 = PredefinedMenuItem::separator(app)?;
-    let p_auto4g = MenuItem::with_id(app, "preset_auto4g", "Auto 4G (FULL)", !busy, None::<&str>)?;
-
-    let mut custom_items: Vec<MenuItem<Wry>> = Vec::with_capacity(settings.custom_presets.len());
-    for p in &settings.custom_presets {
-        let label = if p.rat == "3" {
-            format!("{} ({})", p.name, p.bands)
-        } else {
-            format!("{} ({} · {})", p.name, rat_label(&p.rat), p.bands)
-        };
-        let item = MenuItem::with_id(app, format!("preset_custom:{}", p.id), label, !busy, None::<&str>)?;
-        custom_items.push(item);
-    }
-
-    let sep2 = PredefinedMenuItem::separator(app)?;
     let tether_item = MenuItem::with_id(app, "tether", "Enable USB Phone Tether", !busy, None::<&str>)?;
-
-    let has_watch_proc = !settings.app_watch_process.trim().is_empty();
-    let watch_lbl = if has_watch_proc {
-        format!("App Auto-Band ({})", settings.app_watch_process.trim())
+    let webui_label = if is_mt6890_active {
+        "Open Modem Web UI"
     } else {
-        "App Auto-Band (set in Settings)".to_string()
+        "Open Router Web UI"
     };
-    let app_watch_item = CheckMenuItem::with_id(
-        app,
-        "app_watch",
-        watch_lbl,
-        has_watch_proc,
-        has_watch_proc && settings.app_watch_enabled,
-        None::<&str>,
-    )?;
-
-    let webui_item = MenuItem::with_id(app, "webui", "Open Modem Web UI", true, None::<&str>)?;
+    let webui_item = MenuItem::with_id(app, "webui", webui_label, true, None::<&str>)?;
     let sep3 = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit NetMark", true, None::<&str>)?;
 
-    let mut refs: Vec<&dyn IsMenuItem<Wry>> = vec![&show_item, &refresh_item, &lag_monitor_item, &sep1, &p_auto4g];
-    for ci in &custom_items {
-        refs.push(ci);
-    }
-    refs.push(&sep2);
-    refs.push(&tether_item);
-    refs.push(&app_watch_item);
-    refs.push(&webui_item);
-    refs.push(&sep3);
-    refs.push(&quit_item);
+    let mut busy_items = vec![refresh_item.clone(), tether_item.clone()];
+    let mut app_watch_opt: Option<CheckMenuItem<Wry>> = None;
 
-    let menu = Menu::with_items(app, &refs)?;
-    let mut busy_items = vec![refresh_item, p_auto4g, tether_item];
-    busy_items.extend(custom_items);
-    Ok((menu, lag_monitor_item, app_watch_item, busy_items))
+    let menu = if is_mt6890_active {
+        let p_auto4g = MenuItem::with_id(app, "preset_auto4g", "Auto 4G (FULL)", !busy, None::<&str>)?;
+        let mut custom_items: Vec<MenuItem<Wry>> = Vec::with_capacity(settings.custom_presets.len());
+        for p in &settings.custom_presets {
+            let label = if p.rat == "3" {
+                format!("{} ({})", p.name, p.bands)
+            } else {
+                format!("{} ({} · {})", p.name, rat_label(&p.rat), p.bands)
+            };
+            let item = MenuItem::with_id(app, format!("preset_custom:{}", p.id), label, !busy, None::<&str>)?;
+            custom_items.push(item);
+        }
+        let sep2 = PredefinedMenuItem::separator(app)?;
+        let has_watch_proc = !settings.app_watch_process.trim().is_empty();
+        let watch_lbl = if has_watch_proc {
+            format!("App Auto-Band ({})", settings.app_watch_process.trim())
+        } else {
+            "App Auto-Band (set in Settings)".to_string()
+        };
+        let app_watch_item = CheckMenuItem::with_id(
+            app,
+            "app_watch",
+            watch_lbl,
+            has_watch_proc,
+            has_watch_proc && settings.app_watch_enabled,
+            None::<&str>,
+        )?;
+        let mut refs: Vec<&dyn IsMenuItem<Wry>> =
+            vec![&show_item, &refresh_item, &lag_monitor_item, &sep1, &p_auto4g];
+        for ci in &custom_items {
+            refs.push(ci);
+        }
+        refs.push(&sep2);
+        refs.push(&tether_item);
+        refs.push(&app_watch_item);
+        refs.push(&webui_item);
+        refs.push(&sep3);
+        refs.push(&quit_item);
+        let built = Menu::with_items(app, &refs)?;
+        busy_items.push(p_auto4g);
+        busy_items.extend(custom_items);
+        app_watch_opt = Some(app_watch_item);
+        built
+    } else {
+        Menu::with_items(
+            app,
+            &[
+                &show_item,
+                &refresh_item,
+                &lag_monitor_item,
+                &sep1,
+                &tether_item,
+                &webui_item,
+                &sep3,
+                &quit_item,
+            ],
+        )?
+    };
+
+    Ok((menu, lag_monitor_item, app_watch_opt, busy_items))
 }
 
 async fn rebuild_tray_menu(app: &AppHandle, st: &Arc<AppState>) {
@@ -296,7 +322,16 @@ async fn rebuild_tray_menu(app: &AppHandle, st: &Arc<AppState>) {
     };
     let settings = st.settings.read().await.clone();
     let busy = st.flags.lock().await.busy;
-    if let Ok((menu, lag_monitor_item, app_watch_item, busy_items)) = build_tray_menu(app, &settings, busy) {
+    let is_mt6890_active = st
+        .modems
+        .read()
+        .await
+        .active_profile()
+        .map(|p| p.driver == ModemDriverKind::JointellyMt6890)
+        .unwrap_or(false);
+    if let Ok((menu, lag_monitor_item, app_watch_item, busy_items)) =
+        build_tray_menu(app, &settings, is_mt6890_active, busy)
+    {
         if tray.set_menu(Some(menu)).is_ok() {
             let mut guard = st.tray_handles.lock().await;
             let last_sig = guard.as_ref().and_then(|g| g.last_icon_sig.clone());
@@ -1135,6 +1170,7 @@ async fn reset_active_modem_runtime(
             let _ = tokio::task::spawn_blocking(move || s_copy.save(&p_copy)).await;
         }
     }
+    rebuild_tray_menu(app, st).await;
 }
 
 #[tauri::command]
@@ -2531,8 +2567,19 @@ async fn poll_and_emit_aim(app: &AppHandle, st: &Arc<AppState>, sel: &str, prefe
 }
 
 fn setup_tray(app: &AppHandle, st: Arc<AppState>) -> tauri::Result<()> {
-    let settings = tauri::async_runtime::block_on(async { st.settings.read().await.clone() });
-    let (menu, lag_monitor_item, app_watch_item, busy_items) = build_tray_menu(app, &settings, false)?;
+    let (settings, is_mt6890_active) = tauri::async_runtime::block_on(async {
+        let s = st.settings.read().await.clone();
+        let mt = st
+            .modems
+            .read()
+            .await
+            .active_profile()
+            .map(|p| p.driver == ModemDriverKind::JointellyMt6890)
+            .unwrap_or(false);
+        (s, mt)
+    });
+    let (menu, lag_monitor_item, app_watch_item, busy_items) =
+        build_tray_menu(app, &settings, is_mt6890_active, false)?;
 
     let handles = TrayHandles {
         lag_monitor_item,

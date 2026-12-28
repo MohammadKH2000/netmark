@@ -284,7 +284,7 @@ pub struct RuntimeFlags {
 
 pub struct TrayHandles {
     pub lag_monitor_item: CheckMenuItem<Wry>,
-    pub app_watch_item: CheckMenuItem<Wry>,
+    pub app_watch_item: Option<CheckMenuItem<Wry>>,
     pub busy_items: Vec<MenuItem<Wry>>,
     pub last_icon_sig: Option<(String, u8)>,
 }

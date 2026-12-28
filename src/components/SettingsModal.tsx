@@ -107,13 +107,26 @@ export function SettingsModal({
     { value: "21", label: t("rat5g4gAuto") },
   ];
 
+  const driverLabel = (kind: ModemDriverKind, fallback?: string): string => {
+    switch (kind) {
+      case "jointelly_mt6890":
+        return t("driverJointelly");
+      case "generic_router":
+        return t("driverGeneric");
+      case "zlt_x28":
+        return t("driverZltX28");
+      default:
+        return fallback ?? kind;
+    }
+  };
+
   const driverOptions: DriverMeta[] =
     drivers.length > 0
       ? drivers
       : [
           {
             kind: "jointelly_mt6890",
-            label: "Jointelly MT6890",
+            label: t("driverJointelly"),
             capabilities: {
               cellular_rf: true,
               band_lock: true,
@@ -125,7 +138,7 @@ export function SettingsModal({
           },
           {
             kind: "generic_router",
-            label: "Generic Router (Web UI)",
+            label: t("driverGeneric"),
             capabilities: {
               cellular_rf: false,
               band_lock: false,
@@ -137,7 +150,7 @@ export function SettingsModal({
           },
           {
             kind: "zlt_x28",
-            label: "ZLT X28 (Planned)",
+            label: t("driverZltX28"),
             capabilities: {
               cellular_rf: false,
               band_lock: false,
@@ -222,7 +235,7 @@ export function SettingsModal({
     setMSaving(true);
     try {
       const isNew = editingId === "new";
-      const fallbackName = driverOptions.find((d) => d.kind === mDriver)?.label ?? "Modem";
+      const fallbackName = driverLabel(mDriver, "Modem");
       await onSaveProfile(
         {
           id: isNew ? null : editingId,
@@ -461,7 +474,7 @@ export function SettingsModal({
                               </span>
                             )}
                             <span className="rounded border border-[var(--border)] bg-[var(--bg-chip)] px-1.5 py-0.5 text-[9.5px] text-[var(--text-muted)]">
-                              {p.driver_label}
+                              <BidiText text={driverLabel(p.driver, p.driver_label)} />
                             </span>
                           </div>
                           <div dir="ltr" className="font-mono-num text-[10.5px] text-[var(--text-dim)] mt-0.5 truncate">
@@ -640,7 +653,7 @@ export function SettingsModal({
                     >
                       {driverOptions.map((d) => (
                         <option key={d.kind} value={d.kind}>
-                          {d.label}
+                          {driverLabel(d.kind, d.label)}
                         </option>
                       ))}
                     </select>
