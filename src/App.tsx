@@ -905,7 +905,19 @@ function AppView(p: ViewProps) {
                       {isMt6890Connected
                         ? `${p.telemetry?.rf.rsrp_dbm != null ? `${p.telemetry.rf.rsrp_dbm.toFixed(0)} dBm` : t("connected")}`
                         : activeProfile
-                          ? activeProfile.driver_label
+                          ? (() => {
+                              const dl =
+                                activeProfile.driver === "jointelly_mt6890"
+                                  ? t("driverJointelly")
+                                  : activeProfile.driver === "generic_router"
+                                    ? t("driverGeneric")
+                                    : activeProfile.driver === "zlt_x28"
+                                      ? t("driverZltX28")
+                                      : activeProfile.driver_label;
+                              return activeProfile.name.trim().toLowerCase() === dl.trim().toLowerCase()
+                                ? activeProfile.host
+                                : dl;
+                            })()
                           : t("tabWifi")}
                     </div>
                   </div>
@@ -1227,11 +1239,25 @@ function AppView(p: ViewProps) {
                     }}
                     className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] outline-none focus:border-[#388bfd]"
                   >
-                    {p.secretsInfo.profiles.map((pr) => (
-                      <option key={pr.id} value={pr.id}>
-                        {pr.name} — {pr.driver_label} ({pr.host})
-                      </option>
-                    ))}
+                    {p.secretsInfo.profiles.map((pr) => {
+                      const dl =
+                        pr.driver === "jointelly_mt6890"
+                          ? t("driverJointelly")
+                          : pr.driver === "generic_router"
+                            ? t("driverGeneric")
+                            : pr.driver === "zlt_x28"
+                              ? t("driverZltX28")
+                              : pr.driver_label;
+                      const label =
+                        pr.name.trim().toLowerCase() === dl.trim().toLowerCase()
+                          ? `${pr.name} (${pr.host})`
+                          : `${pr.name} — ${dl} (${pr.host})`;
+                      return (
+                        <option key={pr.id} value={pr.id}>
+                          {label}
+                        </option>
+                      );
+                    })}
                   </select>
                 ) : (
                   <span className="text-[11.5px] text-[var(--text-dim)]">{t("noModemsTitle")}</span>
@@ -1260,38 +1286,46 @@ function AppView(p: ViewProps) {
                           ? p.telemetry == null
                             ? t("connecting")
                             : t("modemOffline")
-                          : activeProfile.driver_label}
+                          : activeProfile.driver === "generic_router"
+                            ? t("driverGeneric")
+                            : activeProfile.driver === "zlt_x28"
+                              ? t("driverZltX28")
+                              : activeProfile.driver_label}
                   </span>
                 )}
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => p.onOpenSettings("modems")}
-                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg-btn)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-btn-hover)] cursor-pointer"
-                >
-                  {p.secretsInfo.profiles.length === 0 ? (
-                    <>
-                      <Plus className="h-3 w-3" />
-                      {t("addModem")}
-                    </>
-                  ) : (
-                    <>
-                      <Settings className="h-3 w-3" />
-                      {t("manageModems")}
-                    </>
-                  )}
-                </button>
-                {webUiUrl && (
+                <Tip title={t("tipManageModemsTitle")} body={t("tipManageModemsBody")}>
                   <button
                     type="button"
-                    onClick={p.onOpenWebUi}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg-chip)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-chip-hover)] cursor-pointer"
+                    onClick={() => p.onOpenSettings("modems")}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg-btn)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-btn-hover)] cursor-pointer"
                   >
-                    <ExternalLink className="h-3 w-3" />
-                    {t("webUi")}
+                    {p.secretsInfo.profiles.length === 0 ? (
+                      <>
+                        <Plus className="h-3 w-3" />
+                        {t("addModem")}
+                      </>
+                    ) : (
+                      <>
+                        <Settings className="h-3 w-3" />
+                        {t("manageModems")}
+                      </>
+                    )}
                   </button>
+                </Tip>
+                {webUiUrl && (
+                  <Tip title={t("tipWebUiTitle")} body={t("tipWebUiBody")}>
+                    <button
+                      type="button"
+                      onClick={p.onOpenWebUi}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg-chip)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-chip-hover)] cursor-pointer"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      {t("webUi")}
+                    </button>
+                  </Tip>
                 )}
               </div>
             </section>

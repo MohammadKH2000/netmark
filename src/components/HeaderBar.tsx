@@ -147,16 +147,48 @@ export function HeaderBar({
     .filter(Boolean)
     .join(" · ");
 
-  const tabs: { id: AppTab; label: string; icon: React.ReactNode; badge?: number }[] = [
-    { id: "overview", label: t("tabOverview"), icon: <LayoutDashboard className="h-3.5 w-3.5" /> },
-    { id: "wifi", label: t("tabWifi"), icon: <Wifi className="h-3.5 w-3.5" /> },
+  const tabs: {
+    id: AppTab;
+    label: string;
+    icon: React.ReactNode;
+    badge?: number;
+    tipTitle: string;
+    tipBody: string;
+    tipDetail?: string;
+  }[] = [
+    {
+      id: "overview",
+      label: t("tabOverview"),
+      icon: <LayoutDashboard className="h-3.5 w-3.5" />,
+      tipTitle: t("tipTabOverviewTitle"),
+      tipBody: t("tipTabOverviewBody"),
+    },
+    {
+      id: "wifi",
+      label: t("tabWifi"),
+      icon: <Wifi className="h-3.5 w-3.5" />,
+      tipTitle: t("tipTabWifiTitle"),
+      tipBody: t("tipTabWifiBody"),
+    },
     {
       id: "history",
       label: t("tabHistory"),
       icon: <Clock className="h-3.5 w-3.5" />,
       badge: incidentsCount > 0 ? incidentsCount : undefined,
+      tipTitle: t("tipTabHistoryTitle"),
+      tipBody: t("tipTabHistoryBody"),
+      tipDetail:
+        incidentsCount > 0
+          ? t("tipTabHistoryIncidents").replace("{count}", String(incidentsCount))
+          : undefined,
     },
-    { id: "modem", label: t("tabModem"), icon: <Router className="h-3.5 w-3.5" /> },
+    {
+      id: "modem",
+      label: t("tabModem"),
+      icon: <Router className="h-3.5 w-3.5" />,
+      tipTitle: t("tipTabModemTitle"),
+      tipBody: t("tipTabModemBody"),
+    },
   ];
 
   return (
@@ -251,32 +283,38 @@ export function HeaderBar({
           {tabs.map((tab) => {
             const active = activeTab === tab.id;
             return (
-              <button
+              <Tip
                 key={tab.id}
-                type="button"
-                aria-current={active ? "page" : undefined}
-                onClick={() => onChangeTab(tab.id)}
-                className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[11.5px] font-semibold transition-all cursor-pointer whitespace-nowrap ${
-                  active
-                    ? "bg-[#1f6feb] text-white shadow-[0_1px_10px_rgba(31,111,235,0.35)]"
-                    : "text-[var(--text-muted)] hover:bg-[var(--bg-chip-hover)] hover:text-[var(--text-primary)]"
-                }`}
+                title={tab.tipTitle}
+                body={tab.tipBody}
+                detail={tab.tipDetail}
               >
-                {tab.icon}
-                <span>
-                  <BidiText text={tab.label} />
-                </span>
-                {tab.badge != null && (
-                  <span
-                    dir="ltr"
-                    className={`rounded-full px-1.5 py-0 font-mono-num text-[9.5px] font-bold ${
-                      active ? "bg-white/20 text-white" : "bg-[#d29922]/20 text-[var(--text-warn)]"
-                    }`}
-                  >
-                    {tab.badge}
+                <button
+                  type="button"
+                  aria-current={active ? "page" : undefined}
+                  onClick={() => onChangeTab(tab.id)}
+                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[11.5px] font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                    active
+                      ? "bg-[#1f6feb] text-white shadow-[0_1px_10px_rgba(31,111,235,0.35)]"
+                      : "text-[var(--text-muted)] hover:bg-[var(--bg-chip-hover)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {tab.icon}
+                  <span>
+                    <BidiText text={tab.label} />
                   </span>
-                )}
-              </button>
+                  {tab.badge != null && (
+                    <span
+                      dir="ltr"
+                      className={`rounded-full px-1.5 py-0 font-mono-num text-[9.5px] font-bold ${
+                        active ? "bg-white/20 text-white" : "bg-[#d29922]/20 text-[var(--text-warn)]"
+                      }`}
+                    >
+                      {tab.badge}
+                    </span>
+                  )}
+                </button>
+              </Tip>
             );
           })}
         </div>
