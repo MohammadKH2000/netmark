@@ -61,7 +61,7 @@ export function AimModeBar({ target, data, onChangeTarget, onResetPeak }: Props)
               <span style={{ color }} className="font-bold">
                 RSRP {data.cell_rf.rsrp_dbm != null ? `${data.cell_rf.rsrp_dbm.toFixed(0)} dBm` : "—"}
                 <span className="ml-1 text-[10px] font-normal text-[var(--text-muted)]">
-                  (Pk {data.peak_rsrp != null ? data.peak_rsrp.toFixed(0) : "—"})
+                  ({t("peakShort")} {data.peak_rsrp != null ? data.peak_rsrp.toFixed(0) : "—"})
                 </span>
               </span>
             </Tip>
@@ -97,7 +97,7 @@ export function AimModeBar({ target, data, onChangeTarget, onResetPeak }: Props)
               <span style={{ color }} className="font-bold">
                 Rtr {data.router_rssi != null ? `${data.router_rssi.toFixed(1)} dBm` : "?"}
                 <span className="ml-1 text-[10px] font-normal text-[var(--text-muted)]">
-                  (Pk {data.peak_router != null ? data.peak_router.toFixed(1) : "?"}
+                  ({t("peakShort")} {data.peak_router != null ? data.peak_router.toFixed(1) : "?"}
                   {data.router_rssi != null && data.peak_router != null && data.router_rssi < data.peak_router
                     ? ` Δ${(data.router_rssi - data.peak_router).toFixed(1)}`
                     : ""}
@@ -110,7 +110,7 @@ export function AimModeBar({ target, data, onChangeTarget, onResetPeak }: Props)
                 {data.client_label}: {data.client_rssi != null ? `${data.client_rssi} dBm` : "?"}
                 {data.client_speed ? ` (${data.client_speed})` : ""}
                 <span className="ml-1 text-[10px] text-[var(--text-muted)]">
-                  (Pk {data.peak_client != null ? data.peak_client : "?"})
+                  ({t("peakShort")} {data.peak_client != null ? data.peak_client : "?"})
                 </span>
               </span>
             </Tip>
@@ -144,7 +144,7 @@ export function AimModeBar({ target, data, onChangeTarget, onResetPeak }: Props)
                     : "bg-[var(--bg-chip)] text-[var(--text-muted)]"
                 }`}
               >
-                Asym {data.asym_db != null ? `${data.asym_db >= 0 ? "+" : ""}${data.asym_db.toFixed(1)}dB` : "—"}
+                {t("linkAsym")} {data.asym_db != null ? `${data.asym_db >= 0 ? "+" : ""}${data.asym_db.toFixed(1)}dB` : "—"}
               </span>
             </Tip>
             <Tip title={t("tipAimSpreadTitle")} body={t("tipAimSpreadBody")}>
@@ -155,7 +155,7 @@ export function AimModeBar({ target, data, onChangeTarget, onResetPeak }: Props)
                     : "bg-[var(--bg-chip)] text-[var(--text-muted)]"
                 }`}
               >
-                Spread {data.spread_db != null ? `${data.spread_db}dB` : "—"}
+                {t("linkSpread")} {data.spread_db != null ? `${data.spread_db}dB` : "—"}
               </span>
             </Tip>
           </div>

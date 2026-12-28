@@ -118,6 +118,12 @@ export function HeaderBar({
           return { statusText: busy.label, statusColor: busy.color };
       }
     }
+    if (busy.label === "Error" && !busy.busy) {
+      return { statusText: t("error"), statusColor: "#f85149" };
+    }
+    if (telemetry?.status === "no_wan") {
+      return { statusText: t("noWan"), statusColor: "#d29922" };
+    }
     if (telemetry?.status === "connected") {
       return { statusText: t("connected"), statusColor: "#3fb950" };
     }
@@ -140,7 +146,11 @@ export function HeaderBar({
   })();
 
   const pillDetail = [
-    telemetry?.status === "connected" ? t("connected") : "",
+    telemetry?.status === "no_wan"
+      ? t("noWan")
+      : telemetry?.status === "connected" && statusText !== t("connected")
+        ? t("connected")
+        : "",
     lagMonitorEnabled ? t("monitoring") : "",
     telemetry?.updated_at ? telemetry.updated_at.slice(0, 8) : "",
   ]
@@ -277,47 +287,60 @@ export function HeaderBar({
         </div>
       </div>
 
-      {/* Mode Tabs: Overview | Wi-Fi | History | Modem (always visible) */}
-      <nav className="flex items-center gap-1 px-3.5 pb-2">
-        <div className="inline-flex rounded-xl border border-[var(--border)] bg-[var(--bg-inset)] p-0.5 gap-0.5">
-          {tabs.map((tab) => {
-            const active = activeTab === tab.id;
-            return (
-              <Tip
-                key={tab.id}
-                title={tab.tipTitle}
-                body={tab.tipBody}
-                detail={tab.tipDetail}
+      {/* Full-width horizontal main navigation tabs separating sections cleanly */}
+      <nav
+        aria-label="Main navigation"
+        className="grid grid-cols-4 border-t border-[var(--border-subtle)] bg-[var(--bg-header)]"
+      >
+        {tabs.map((tab, idx) => {
+          const active = activeTab === tab.id;
+          return (
+            <Tip
+              key={tab.id}
+              as="div"
+              className="flex min-w-0"
+              title={tab.tipTitle}
+              body={tab.tipBody}
+              detail={tab.tipDetail}
+            >
+              <button
+                type="button"
+                aria-current={active ? "page" : undefined}
+                onClick={() => onChangeTab(tab.id)}
+                className={`relative flex w-full items-center justify-center gap-2 px-3 py-2 text-[12px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  idx > 0 ? "border-s border-[var(--border-subtle)]" : ""
+                } ${
+                  active
+                    ? "bg-[#1f6feb]/10 text-[var(--text-strong)]"
+                    : "text-[var(--text-muted)] hover:bg-[var(--bg-chip-hover)] hover:text-[var(--text-primary)]"
+                }`}
               >
-                <button
-                  type="button"
-                  aria-current={active ? "page" : undefined}
-                  onClick={() => onChangeTab(tab.id)}
-                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[11.5px] font-semibold transition-all cursor-pointer whitespace-nowrap ${
-                    active
-                      ? "bg-[#1f6feb] text-white shadow-[0_1px_10px_rgba(31,111,235,0.35)]"
-                      : "text-[var(--text-muted)] hover:bg-[var(--bg-chip-hover)] hover:text-[var(--text-primary)]"
-                  }`}
-                >
-                  {tab.icon}
-                  <span>
-                    <BidiText text={tab.label} />
+                <span className={active ? "text-[var(--text-accent)]" : ""}>{tab.icon}</span>
+                <span>
+                  <BidiText text={tab.label} />
+                </span>
+                {tab.badge != null && (
+                  <span
+                    dir="ltr"
+                    className={`rounded-full px-1.5 py-0 font-mono-num text-[9.5px] font-bold ${
+                      active
+                        ? "bg-[#d29922]/25 text-[var(--text-warn)]"
+                        : "bg-[#d29922]/20 text-[var(--text-warn)]"
+                    }`}
+                  >
+                    {tab.badge}
                   </span>
-                  {tab.badge != null && (
-                    <span
-                      dir="ltr"
-                      className={`rounded-full px-1.5 py-0 font-mono-num text-[9.5px] font-bold ${
-                        active ? "bg-white/20 text-white" : "bg-[#d29922]/20 text-[var(--text-warn)]"
-                      }`}
-                    >
-                      {tab.badge}
-                    </span>
-                  )}
-                </button>
-              </Tip>
-            );
-          })}
-        </div>
+                )}
+                <span
+                  aria-hidden="true"
+                  className={`absolute inset-x-0 bottom-0 h-[2.5px] transition-opacity ${
+                    active ? "bg-[#388bfd] opacity-100" : "opacity-0"
+                  }`}
+                />
+              </button>
+            </Tip>
+          );
+        })}
       </nav>
     </header>
   );

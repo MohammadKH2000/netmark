@@ -83,6 +83,16 @@ pub fn summarize_rtts(rtts: &[u32], sent: u32) -> PingStats {
 }
 
 pub async fn run_ping(host: &str, count: u32, timeout_ms: u32, cancel: &CancellationToken) -> PingStats {
+    run_ping_spaced(host, count, timeout_ms, 120, cancel).await
+}
+
+pub async fn run_ping_spaced(
+    host: &str,
+    count: u32,
+    timeout_ms: u32,
+    interval_ms: u64,
+    cancel: &CancellationToken,
+) -> PingStats {
     let mut rtts = Vec::with_capacity(count as usize);
     let mut sent = 0u32;
     for i in 0..count {
@@ -90,13 +100,17 @@ pub async fn run_ping(host: &str, count: u32, timeout_ms: u32, cancel: &Cancella
             break;
         }
         sent += 1;
+        let t0 = Instant::now();
         if let Some(ms) = platform::ping_once_ms(host, timeout_ms).await {
             rtts.push(ms);
         }
         if i + 1 < count {
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+            let wait = Duration::from_millis(interval_ms).saturating_sub(t0.elapsed());
+            if !wait.is_zero() {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(wait) => {}
+                }
             }
         }
     }
@@ -245,14 +259,16 @@ async fn run_dl_stream(client: Client, duration_s: u64, cancel: CancellationToke
 
 /// Server-ACKed fixed-size POST upload stream (explicit Content-Length, zero fake buffered Mbps).
 async fn run_ul_stream(client: Client, duration_s: u64, cancel: CancellationToken) -> f64 {
-    const CHUNK_BYTES: usize = 512 * 1024; // 512 KB per ACKed POST
+    // 128 KB chunks ensure even slow ~0.5 Mbps cellular uplinks complete cleanly before deadline.
+    const CHUNK_BYTES: usize = 128 * 1024;
     let payload = Bytes::from(vec![0x5au8; CHUNK_BYTES]);
     let deadline = Instant::now() + Duration::from_secs(duration_s);
-    let started = Instant::now();
+    let mut started: Option<Instant> = None;
     let mut acked_bytes: u64 = 0;
 
     while Instant::now() < deadline && !cancel.is_cancelled() {
         let remain = deadline.saturating_duration_since(Instant::now()) + Duration::from_secs(3);
+        let req_start = Instant::now();
         let req = client
             .post("https://speed.cloudflare.com/__up")
             .header("Content-Type", "application/octet-stream")
@@ -269,6 +285,11 @@ async fn run_ul_stream(client: Client, duration_s: u64, cancel: CancellationToke
             Ok(Ok(resp)) if resp.status().is_success() => {
                 // Consume body briefly so keep-alive socket returns cleanly to the pool.
                 let _ = resp.bytes().await;
+                if started.is_none() {
+                    // Start clock on first completed chunk warmup so TCP+TLS setup does not
+                    // systematically deflate upload throughput on high-RTT cellular links.
+                    started = Some(req_start);
+                }
                 acked_bytes += CHUNK_BYTES as u64;
             }
             _ => break,
@@ -278,7 +299,10 @@ async fn run_ul_stream(client: Client, duration_s: u64, cancel: CancellationToke
     if acked_bytes == 0 {
         return 0.0;
     }
-    let elapsed = started.elapsed().as_secs_f64().max(0.1);
+    let elapsed = started
+        .map(|s| s.elapsed().as_secs_f64())
+        .unwrap_or(duration_s as f64)
+        .max(0.1);
     (acked_bytes as f64) * 8.0 / elapsed / 1_000_000.0
 }
 
@@ -294,7 +318,9 @@ pub async fn run_load_phase(
     let Ok(client) = build_speed_client(proxy_url, duration_s) else {
         return (0.0, PingStats::default(), PingStats::default());
     };
-    let ping_count = duration_s.saturating_sub(2).max(4) as u32;
+    let ping_count = duration_s.saturating_sub(1).clamp(4, 12) as u32;
+    let load_window_ms = duration_s.saturating_sub(2).max(2) * 1000;
+    let load_interval_ms = (load_window_ms / ping_count.max(1) as u64).max(350);
 
     let mut handles = Vec::with_capacity(streams);
     for _ in 0..streams {
@@ -315,7 +341,7 @@ pub async fn run_load_phase(
                 _ = cc_gw.cancelled() => return PingStats::default(),
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
-            run_ping(&gw_ip, ping_count, 1200, &cc_gw).await
+            run_ping_spaced(&gw_ip, ping_count, 1200, load_interval_ms, &cc_gw).await
         });
 
         let cc_cf = cancel.clone();
@@ -324,7 +350,7 @@ pub async fn run_load_phase(
                 _ = cc_cf.cancelled() => return PingStats::default(),
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
-            run_ping(CF_IP, ping_count, 1200, &cc_cf).await
+            run_ping_spaced(CF_IP, ping_count, 1200, load_interval_ms, &cc_cf).await
         });
 
         let mut total_mbps = 0.0f64;
@@ -731,9 +757,11 @@ where
     let dl_mbps = rec.get("dl_mbps").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let ul_mbps = rec.get("ul_mbps").and_then(|v| v.as_f64()).unwrap_or(0.0);
 
-    let verdicts = diagnostics::evaluate_bench_verdicts(
+    let verdicts = diagnostics::evaluate_bench_verdicts_full(
         &gw_stats,
         &wan_stats,
+        Some(dl_mbps),
+        Some(ul_mbps),
         dl_bloat,
         ul_bloat,
         gw_dl_bloat,
@@ -870,8 +898,23 @@ where
         _ => None,
     };
     let spread = r_client.as_ref().and_then(|c| c.chain_spread_db);
+    let r_raw = r_client
+        .as_ref()
+        .map(|c| c.rssi_raw.as_str())
+        .unwrap_or("");
     let channel_map = diagnostics::build_channel_map(&scan, &wf);
-    let verdicts = diagnostics::evaluate_wifi_verdicts(&wf, &scan, &ev, Some(&gw), asym, spread);
+    let verdicts = diagnostics::evaluate_wifi_verdicts_detailed(
+        &wf,
+        &scan,
+        &ev,
+        Some(&gw),
+        &diagnostics::WifiVerdictExtra {
+            asym_db: asym,
+            chain_spread_db: spread,
+            router_rssi_avg_dbm: r_rssi,
+            router_rssi_raw: r_raw,
+        },
+    );
 
     emit(format!(
         "[OK] Wi-Fi Check: {} · Ch {} · {} dBm · RX/TX {}/{} Mbps",

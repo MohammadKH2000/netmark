@@ -2362,17 +2362,28 @@ fn spawn_background_loops(app: AppHandle, st: Arc<AppState>) {
                         }
                         let fallback_gw = st.modems.read().await.active_profile().map(|p| p.host.clone());
                         let gw_ip = network::resolve_gateway_ip(fallback_gw.as_deref()).await;
-                        let (gw_ms, wan_ms, wf) = tokio::join!(
-                            platform::ping_once_ms(&gw_ip, 800),
-                            platform::ping_once_ms(config::CF_IP, 1000),
-                            platform::get_wifi_interface_info(),
-                        );
+                        let pc_link_now = platform::get_pc_link_info_cached(20).await;
+                        let is_wifi_link = pc_link_now.link_type == "wifi" || pc_link_now.link_type == "unknown";
+                        let (gw_ms, wan_ms, wf) = if is_wifi_link {
+                            tokio::join!(
+                                platform::ping_once_ms(&gw_ip, 800),
+                                platform::ping_once_ms(config::CF_IP, 1000),
+                                platform::get_wifi_interface_info(),
+                            )
+                        } else {
+                            let (g, w) = tokio::join!(
+                                platform::ping_once_ms(&gw_ip, 800),
+                                platform::ping_once_ms(config::CF_IP, 1000),
+                            );
+                            (g, w, platform::WifiInterfaceInfo::default())
+                        };
                         let sample = monitor::MonitorSample {
                             timestamp: monitor::now_iso_local(),
                             gw_ms,
                             wan_ms,
-                            wifi_connected: wf.connected,
-                            rssi_dbm: wf.rssi_dbm,
+                            wifi_connected: is_wifi_link && wf.connected,
+                            rssi_dbm: if is_wifi_link { wf.rssi_dbm } else { None },
+                            is_wifi_link,
                         };
                         let (incidents, health) = {
                             let mut mon = st.lag_monitor.lock().await;
@@ -3283,6 +3294,89 @@ wlo1\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
         let wan = network::PingStats { avg_ms: Some(45.0), loss_pct: 0.0, jitter_ms: Some(6.0), ..Default::default() };
         let bv = diagnostics::evaluate_bench_verdicts(&gw, &wan, Some(180.0), Some(40.0), Some(4.0), Some(4.0), "D");
         assert!(bv.iter().any(|v| v.id == "isp_bloat_high"));
+
+        // D1: 0 overlapping neighbors on Ch 11 with high airtime must emit `channel_busy`, NEVER `channel_crowded`
+        let wf11 = platform::WifiInterfaceInfo {
+            connected: true,
+            band: "2.4 GHz".into(),
+            channel: Some(11),
+            rssi_dbm: Some(-62),
+            ..Default::default()
+        };
+        let mut scan_busy = platform::build_wifi_scan_result(
+            vec![platform::WifiNeighbor {
+                bssid: "e8:78:29:10:02:89".into(),
+                channel: Some(11),
+                signal_pct: Some(78),
+                band: "2.4 GHz".into(),
+                util_pct: Some(72),
+                ..Default::default()
+            }],
+            "e8:78:29:10:02:89",
+            Some(11),
+        );
+        // D4: own AP alone means scan_available == true AND tie-break keeps current Ch 11!
+        assert!(scan_busy.scan_available);
+        assert_eq!(scan_busy.neighbor_bssids, 0);
+        assert_eq!(scan_busy.cleanest_2g_channels.first().copied(), Some(11));
+        scan_busy.active_ch_util_pct = Some(72);
+        let v_busy = diagnostics::evaluate_wifi_verdicts(&wf11, &scan_busy, &platform::WlanEventsSummary::default(), None, None, None);
+        assert!(!v_busy.iter().any(|v| v.id == "channel_crowded"));
+        assert!(v_busy.iter().any(|v| v.id == "channel_busy"));
+
+        // D3: no ping + clean scan => wifi_scan_clean (never "steady — ms")
+        scan_busy.active_ch_util_pct = Some(20);
+        let v_clean = diagnostics::evaluate_wifi_verdicts(&wf11, &scan_busy, &platform::WlanEventsSummary::default(), None, None, None);
+        assert_eq!(v_clean[0].id, "wifi_scan_clean");
+
+        // D6: BSSID with different 1st octet must NOT be hidden as own AP
+        let scan_d6 = platform::build_wifi_scan_result(
+            vec![
+                platform::WifiNeighbor { bssid: "11:22:33:44:55:66".into(), channel: Some(11), band: "2.4 GHz".into(), ..Default::default() },
+                platform::WifiNeighbor { bssid: "99:22:33:aa:bb:cc".into(), channel: Some(11), band: "2.4 GHz".into(), ..Default::default() },
+            ],
+            "11:22:33:44:55:66",
+            Some(11),
+        );
+        assert_eq!(scan_d6.neighbor_bssids, 1);
+
+        // D8 & D9: directional asymmetry + raw chains on spread_high
+        let v_asym = diagnostics::evaluate_wifi_verdicts_detailed(
+            &wf11,
+            &scan_busy,
+            &platform::WlanEventsSummary::default(),
+            None,
+            &diagnostics::WifiVerdictExtra {
+                asym_db: Some(15.8),
+                chain_spread_db: Some(12),
+                router_rssi_avg_dbm: Some(-78.0),
+                router_rssi_raw: "-72 / -84",
+            },
+        );
+        assert!(v_asym.iter().any(|v| v.id == "asym_pc_tx_weak" && v.params.get("rtr_rssi").map(String::as_str) == Some("-78")));
+        assert!(v_asym.iter().any(|v| v.id == "spread_high" && v.params.get("chains").map(String::as_str) == Some("-72 / -84")));
+
+        // D5: bad verdict sorts ahead of warn even when pushed later
+        let v_sort = diagnostics::evaluate_wifi_verdicts(
+            &wf,
+            &scan,
+            &platform::WlanEventsSummary { disc: 9, ..Default::default() },
+            Some(&network::PingStats { loss_pct: 4.0, avg_ms: Some(5.0), ..Default::default() }),
+            Some(-19.0),
+            None,
+        );
+        assert_eq!(v_sort[0].severity, "bad");
+        assert!(v_sort.iter().any(|v| v.id == "drops_frequent"));
+
+        // D2: Grade C (+100 ms), 0 Mbps, missing GW ping, and blocked ICMP must never falsely say healthy/ISP
+        let bv_c = diagnostics::evaluate_bench_verdicts_full(&gw, &wan, Some(30.0), Some(10.0), Some(100.0), Some(20.0), None, None, "C");
+        assert!(bv_c.iter().any(|v| v.id == "bufferbloat_high"));
+        let bv_fail = diagnostics::evaluate_bench_verdicts_full(&gw, &wan, Some(0.0), Some(0.0), None, None, None, None, "N/A");
+        assert!(bv_fail.iter().any(|v| v.id == "speedtest_failed"));
+        assert!(!bv_fail.iter().any(|v| v.id == "link_healthy"));
+        let gw_blk = network::PingStats { loss_pct: 100.0, ..Default::default() };
+        let bv_blk = diagnostics::evaluate_bench_verdicts_full(&gw_blk, &wan, Some(30.0), Some(10.0), Some(10.0), Some(10.0), None, None, "A+");
+        assert!(bv_blk.iter().any(|v| v.id == "gw_icmp_blocked"));
     }
 
     #[test]
@@ -3370,6 +3464,7 @@ wlo1\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
                 wan_ms: Some(30),
                 wifi_connected: true,
                 rssi_dbm: Some(-60),
+                is_wifi_link: true,
             });
         }
         assert_eq!(mon.baseline_wan_ms(), Some(30.0));
@@ -3381,6 +3476,7 @@ wlo1\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
                 wan_ms: Some(300),
                 wifi_connected: true,
                 rssi_dbm: Some(-60),
+                is_wifi_link: true,
             });
             assert!(emitted.is_empty(), "spike falsely ended at sample {i}");
         }
@@ -3391,6 +3487,7 @@ wlo1\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
             wan_ms: Some(31),
             wifi_connected: true,
             rssi_dbm: Some(-60),
+            is_wifi_link: true,
         });
         assert_eq!(inc_a.len(), 1);
         assert_eq!(inc_a[0].duration_s, 24);
@@ -3403,6 +3500,7 @@ wlo1\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
             wan_ms: Some(250),
             wifi_connected: true,
             rssi_dbm: Some(-60),
+            is_wifi_link: true,
         });
         mon.push_sample(monitor::MonitorSample {
             timestamp: "2026-12-27T12:02:04".into(),
@@ -3410,6 +3508,7 @@ wlo1\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
             wan_ms: Some(260),
             wifi_connected: true,
             rssi_dbm: Some(-60),
+            is_wifi_link: true,
         });
         let inc_b = mon.push_sample(monitor::MonitorSample {
             timestamp: "2026-12-27T12:02:06".into(),
@@ -3417,6 +3516,7 @@ wlo1\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
             wan_ms: Some(30),
             wifi_connected: true,
             rssi_dbm: Some(-60),
+            is_wifi_link: true,
         });
         assert_eq!(inc_b.len(), 1);
         assert_ne!(inc_a[0].id, inc_b[0].id);
@@ -3463,6 +3563,7 @@ wlo1\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
                 wan_ms: Some(30),
                 wifi_connected: true,
                 rssi_dbm: Some(-60),
+                is_wifi_link: true,
             });
             assert!(emitted.is_empty());
         }
@@ -3475,6 +3576,7 @@ wlo1\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
             wan_ms: Some(210),
             wifi_connected: true,
             rssi_dbm: Some(-60),
+            is_wifi_link: true,
         }).is_empty());
         assert!(mon.push_sample(monitor::MonitorSample {
             timestamp: "2026-12-27T12:00:12".into(),
@@ -3482,6 +3584,7 @@ wlo1\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
             wan_ms: Some(250),
             wifi_connected: true,
             rssi_dbm: Some(-60),
+            is_wifi_link: true,
         }).is_empty());
         let inc1 = mon.push_sample(monitor::MonitorSample {
             timestamp: "2026-12-27T12:00:14".into(),
@@ -3489,19 +3592,21 @@ wlo1\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
             wan_ms: Some(32),
             wifi_connected: true,
             rssi_dbm: Some(-60),
+            is_wifi_link: true,
         });
         assert_eq!(inc1.len(), 1);
         assert_eq!(inc1[0].kind, "spike");
         assert_eq!(inc1[0].cause, "isp");
         assert_eq!(inc1[0].peak_ms, Some(250));
 
-        // 2-sample drop with GW failure -> local_wifi drop
+        // 2-sample drop with GW failure -> local_wifi drop recording WORST during-drop RSSI (-16 dB)
         assert!(mon.push_sample(monitor::MonitorSample {
             timestamp: "2026-12-27T12:00:16".into(),
             gw_ms: None,
             wan_ms: None,
             wifi_connected: true,
             rssi_dbm: Some(-75),
+            is_wifi_link: true,
         }).is_empty());
         assert!(mon.push_sample(monitor::MonitorSample {
             timestamp: "2026-12-27T12:00:18".into(),
@@ -3509,6 +3614,7 @@ wlo1\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
             wan_ms: None,
             wifi_connected: true,
             rssi_dbm: Some(-76),
+            is_wifi_link: true,
         }).is_empty());
         let inc2 = mon.push_sample(monitor::MonitorSample {
             timestamp: "2026-12-27T12:00:20".into(),
@@ -3516,10 +3622,12 @@ wlo1\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
             wan_ms: Some(31),
             wifi_connected: true,
             rssi_dbm: Some(-61),
+            is_wifi_link: true,
         });
         assert_eq!(inc2.len(), 1);
         assert_eq!(inc2[0].kind, "drop");
         assert_eq!(inc2[0].cause, "local_wifi");
+        assert_eq!(inc2[0].rssi_delta_db, Some(-16));
 
         // Wi-Fi disconnect event
         let inc3 = mon.push_sample(monitor::MonitorSample {
@@ -3528,6 +3636,7 @@ wlo1\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
             wan_ms: None,
             wifi_connected: false,
             rssi_dbm: None,
+            is_wifi_link: true,
         });
         assert_eq!(inc3.len(), 1);
         assert_eq!(inc3[0].kind, "wifi_disconnect");

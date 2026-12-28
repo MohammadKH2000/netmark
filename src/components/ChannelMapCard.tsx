@@ -1,8 +1,9 @@
 import { useState } from "react";
-import { RefreshCw, Radio } from "lucide-react";
+import { RefreshCw, Radio, CheckCircle2 } from "lucide-react";
 import type { ChannelBucket, ChannelMapData } from "../types";
 import { useI18n } from "../i18n";
 import { BidiText } from "../utils/bidi";
+import { Tip } from "./Tooltip";
 
 interface Props {
   data: ChannelMapData | null;
@@ -17,12 +18,16 @@ function BandChart({
   label,
   currentLabel,
   recommendedLabel,
+  neighborsLabel,
+  overlapLabel,
 }: {
   buckets: ChannelBucket[];
   is2g: boolean;
   label: string;
   currentLabel: string;
   recommendedLabel: string;
+  neighborsLabel: string;
+  overlapLabel: string;
 }) {
   if (buckets.length === 0) return null;
 
@@ -47,7 +52,7 @@ function BandChart({
         <span className="font-semibold text-[var(--text-secondary)]">
           <BidiText text={label} />
         </span>
-        <div className="flex items-center gap-3 text-[10px]">
+        <div className="flex flex-wrap items-center gap-2.5 text-[10px]">
           <span className="inline-flex items-center gap-1">
             <span className="h-2 w-2 rounded-sm bg-[#388bfd]" />
             {currentLabel}
@@ -56,6 +61,17 @@ function BandChart({
             <span className="h-2 w-2 rounded-sm bg-[#3fb950]" />
             {recommendedLabel}
           </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="h-2 w-2 rounded-sm bg-[#d29922]" />
+            <span className="h-2 w-2 rounded-sm bg-[#f85149] -ms-0.5" />
+            {neighborsLabel}
+          </span>
+          {is2g && (
+            <span className="inline-flex items-center gap-1">
+              <span className="h-2 w-2 rounded-sm bg-[#d29922]/30 border border-[#d29922]/50" />
+              {overlapLabel}
+            </span>
+          )}
         </div>
       </div>
 
@@ -96,7 +112,17 @@ function BandChart({
             return (
               <g key={b.channel}>
                 <title>
-                  {`Ch ${b.channel} (${b.band}) — APs: ${b.ap_count}${is2g ? `, Overlap: ${b.overlap_pressure}` : ""}${b.max_util_pct != null ? `, Util: ${b.max_util_pct}%` : ""}`}
+                  {[
+                    `Ch ${b.channel} (${b.band})`,
+                    b.is_current ? currentLabel : "",
+                    b.is_recommended ? recommendedLabel : "",
+                    `APs: ${b.ap_count}`,
+                    is2g ? `${overlapLabel}: ${b.overlap_pressure}` : "",
+                    b.peak_signal_pct != null ? `Peak: ${b.peak_signal_pct}%` : "",
+                    b.max_util_pct != null ? `Util: ${b.max_util_pct}%` : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
                 </title>
                 {/* Soft overlap pressure bar (2.4 GHz) */}
                 {ovH > 0 && (
@@ -215,9 +241,9 @@ export function ChannelMapCard({ data, connected, scanning, onRescan }: Props) {
           <span className="text-[11px] font-bold tracking-wider uppercase text-[var(--text-strong)]">
             <BidiText text={t("channelMapTitle")} />
           </span>
-          {data && (
-            <span dir="ltr" className="font-mono-num text-[10.5px] text-[var(--text-muted)]">
-              ({data.neighbor_count} {t("nearbyNetworks")})
+          {data && data.scan_available && (
+            <span className="font-mono-num text-[10.5px] text-[var(--text-muted)]">
+              (<bdi dir="ltr">{data.neighbor_count}</bdi> {t("nearbyNetworks")})
             </span>
           )}
         </div>
@@ -260,6 +286,10 @@ export function ChannelMapCard({ data, connected, scanning, onRescan }: Props) {
         <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-chart)] px-4 py-6 text-center text-[12px] text-[var(--text-muted)]">
           <BidiText text={t("noScanYet")} />
         </div>
+      ) : !data.scan_available ? (
+        <div className="rounded-lg border border-[#d29922]/30 bg-[#d29922]/10 px-4 py-5 text-center text-[12px] text-[var(--text-warn)]">
+          <BidiText text={t("chMapScanMissing")} />
+        </div>
       ) : (
         <>
           <BandChart
@@ -268,6 +298,8 @@ export function ChannelMapCard({ data, connected, scanning, onRescan }: Props) {
             label={bandView === "2g" ? t("band2g") : t("band5g")}
             currentLabel={t("legendCurrent")}
             recommendedLabel={t("legendRecommended")}
+            neighborsLabel={t("legendNeighbors")}
+            overlapLabel={t("legendOverlap")}
           />
 
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
@@ -280,13 +312,21 @@ export function ChannelMapCard({ data, connected, scanning, onRescan }: Props) {
                   </bdi>
                 </span>
               )}
-              {data.active_util_pct != null && (
-                <span>
-                  {t("activeUtil")}:{" "}
-                  <bdi dir="ltr" className="font-mono-num font-semibold text-[var(--text-primary)]">
-                    {data.active_util_pct}%
-                  </bdi>
+              {data.current_channel != null && recommended[0] === data.current_channel && (
+                <span className="inline-flex items-center gap-1 rounded-full border border-[#3fb950]/35 bg-[#3fb950]/12 px-2 py-0.5 text-[10px] font-semibold text-[var(--text-success)]">
+                  <CheckCircle2 className="h-3 w-3" />
+                  {t("alreadyCleanest")}
                 </span>
+              )}
+              {data.active_util_pct != null && (
+                <Tip title={t("activeUtil")} body={t("tipColUtilBody")}>
+                  <span className="cursor-help">
+                    {t("activeUtil")}:{" "}
+                    <bdi dir="ltr" className="font-mono-num font-semibold text-[var(--text-primary)]">
+                      {data.active_util_pct}%
+                    </bdi>
+                  </span>
+                </Tip>
               )}
             </div>
             {data.current_channel != null && (

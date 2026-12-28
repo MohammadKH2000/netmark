@@ -18,17 +18,18 @@ interface Props {
 }
 
 const ERR_RE = /\[ERROR\]|\bfail(?:ed|ure)?\b/i;
-const ZERO_FAIL_RE = /\b0\s+fail(?:ed|ures)?\b/i;
+const ZERO_FAIL_RE = /\b0\s+(?:auth\s+)?fail(?:ed|ures)?\b/i;
 const TS_RE = /^(\[\d{2}:\d{2}:\d{2}\])(\s*.*)$/;
 const TECH_TAG_RE = /\[tech\]\s*/i;
 
 function lineClass(line: string): string {
-  if (line.includes("[ERROR]") || (ERR_RE.test(line) && !ZERO_FAIL_RE.test(line))) {
-    return "text-[var(--text-danger)]";
-  }
+  if (line.includes("[ERROR]")) return "text-[var(--text-danger)]";
   if (line.includes("[WARN]") || line.includes("[warn]")) return "text-[var(--text-warn)]";
   if (line.includes("[OK]") || line.includes("[ROLLBACK]")) return "text-[var(--text-success)]";
   if (line.includes("[tech]")) return "text-[var(--text-dim)]";
+  if (ERR_RE.test(line) && !ZERO_FAIL_RE.test(line)) {
+    return "text-[var(--text-danger)]";
+  }
   if (line.includes("===")) return "text-[var(--text-accent)] font-semibold";
   return "text-[var(--text-log)]";
 }

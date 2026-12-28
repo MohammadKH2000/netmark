@@ -480,7 +480,7 @@ export function SettingsModal({
                           <div dir="ltr" className="font-mono-num text-[10.5px] text-[var(--text-dim)] mt-0.5 truncate">
                             {p.host}
                             {p.username ? ` · ${p.username}` : ""}
-                            {p.proxy_url ? ` · proxy` : ""}
+                            {p.proxy_url ? ` · ${t("proxyBadge")}` : ""}
                           </div>
                         </div>
 
@@ -708,7 +708,7 @@ export function SettingsModal({
                       <button
                         type="button"
                         tabIndex={-1}
-                        aria-label={mShowPass ? "Hide password" : "Show password"}
+                        aria-label={mShowPass ? t("hidePassword") : t("showPassword")}
                         onClick={() => setMShowPass((v) => !v)}
                         className="absolute end-2 top-1/2 -translate-y-1/2 rounded p-1 text-[var(--text-dim)] hover:text-[var(--text-primary)] cursor-pointer"
                       >

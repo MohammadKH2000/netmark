@@ -450,7 +450,7 @@ export function HistoryModal({
         getText: (r) => fmt(asNum(r.rsrq_db), "", 1),
         render: (r) => {
           const v = asNum(r.rsrq_db);
-          const cls = v == null ? "" : v >= -10 ? "text-[var(--text-success)]" : v >= -14 ? "text-[var(--text-warn)]" : "text-[var(--text-danger)]";
+          const cls = v == null ? "" : v >= -10 ? "text-[var(--text-success)]" : v >= -15 ? "text-[var(--text-warn)]" : "text-[var(--text-danger)]";
           return <span className={cls}>{fmt(v, "", 1)}</span>;
         },
         className: "font-mono-num",
@@ -666,19 +666,26 @@ export function HistoryModal({
     const items =
       view === 1 || (a.label === "wifi_check" && b.label === "wifi_check")
         ? [
-            mk("PC RSSI", a.wifi_pc_rssi_dbm, b.wifi_pc_rssi_dbm, "dB", true, 0),
-            mk("Rtr RSSI", a.router_rssi_avg_dbm, b.router_rssi_avg_dbm, "dB", true, 1),
-            mk("Asym", a.wifi_asymmetry_db, b.wifi_asymmetry_db, "dB", false, 1),
-            mk("GW Avg", a.gw_avg_ms, b.gw_avg_ms, "ms", false, 1),
-            mk("GW Jit", a.gw_jitter_ms, b.gw_jitter_ms, "ms", false, 1),
+            mk(t("colPcRssi"), a.wifi_pc_rssi_dbm, b.wifi_pc_rssi_dbm, "dB", true, 0),
+            mk(t("colRtrRssi"), a.router_rssi_avg_dbm, b.router_rssi_avg_dbm, "dB", true, 1),
+            (() => {
+              const na = asNum(a.wifi_asymmetry_db);
+              const nb = asNum(b.wifi_asymmetry_db);
+              if (na == null || nb == null) return null;
+              const dAbs = Math.abs(nb) - Math.abs(na);
+              const color = Math.abs(dAbs) < 1e-6 ? "var(--text-muted)" : dAbs < 0 ? "var(--text-success)" : "var(--text-danger)";
+              return { lbl: t("linkAsym"), text: `${dAbs >= 0 ? "+" : ""}${dAbs.toFixed(1)}dB`, color };
+            })(),
+            mk(t("colGwAvg"), a.gw_avg_ms, b.gw_avg_ms, "ms", false, 1),
+            mk(t("colGwJit"), a.gw_jitter_ms, b.gw_jitter_ms, "ms", false, 1),
           ]
         : [
-            mk("DL", a.dl_mbps, b.dl_mbps, "Mbps", true, 2),
-            mk("UL", a.ul_mbps, b.ul_mbps, "Mbps", true, 2),
+            mk(t("dlLabel"), a.dl_mbps, b.dl_mbps, "Mbps", true, 2),
+            mk(t("ulLabel"), a.ul_mbps, b.ul_mbps, "Mbps", true, 2),
             mk("1.1.1.1", a.cf_idle_avg_ms, b.cf_idle_avg_ms, "ms", false, 1),
             mk(secShort, getSecondaryAvg(a), getSecondaryAvg(b), "ms", false, 1),
-            mk("DL Blt", asNum(a.dl_bloat_ms) ?? computeBloat(a.dl_loaded_avg_ms, a.cf_idle_avg_ms), asNum(b.dl_bloat_ms) ?? computeBloat(b.dl_loaded_avg_ms, b.cf_idle_avg_ms), "ms", false, 0),
-            mk("UL Blt", asNum(a.ul_bloat_ms) ?? computeBloat(a.ul_loaded_avg_ms, a.cf_idle_avg_ms), asNum(b.ul_bloat_ms) ?? computeBloat(b.ul_loaded_avg_ms, b.cf_idle_avg_ms), "ms", false, 0),
+            mk(t("colDlBlt"), asNum(a.dl_bloat_ms) ?? computeBloat(a.dl_loaded_avg_ms, a.cf_idle_avg_ms), asNum(b.dl_bloat_ms) ?? computeBloat(b.dl_loaded_avg_ms, b.cf_idle_avg_ms), "ms", false, 0),
+            mk(t("colUlBlt"), asNum(a.ul_bloat_ms) ?? computeBloat(a.ul_loaded_avg_ms, a.cf_idle_avg_ms), asNum(b.ul_bloat_ms) ?? computeBloat(b.ul_loaded_avg_ms, b.cf_idle_avg_ms), "ms", false, 0),
             mk("RSRP", a.rsrp_dbm, b.rsrp_dbm, "dB", true, 0),
             mk("RSRQ", a.rsrq_db, b.rsrq_db, "dB", true, 1),
             mk("SINR", a.sinr_source ? a.sinr_db : null, b.sinr_source ? b.sinr_db : null, "dB", true, 1),

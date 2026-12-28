@@ -322,10 +322,10 @@ pub async fn get_pc_link_info() -> PcLinkInfo {
     let is_wifi = Path::new(&format!("/sys/class/net/{iface}/wireless")).exists();
     let driver = read_iface_driver(&iface);
     let drv_low = driver.to_lowercase();
+    // Exclude generic `enx*` (used by standard USB-to-Ethernet adapters too) unless backed by a phone-tether driver.
     let is_usb_tether = iface.starts_with("usb")
-        || iface.starts_with("enx")
         || iface.starts_with("rndis")
-        || ["rndis_host", "cdc_ncm", "cdc_ether", "ipheth"].contains(&drv_low.as_str());
+        || ["rndis_host", "cdc_ncm", "ipheth"].contains(&drv_low.as_str());
     let link_type = if is_wifi { "wifi" } else { "ethernet" };
 
     let mac = fs::read_to_string(format!("/sys/class/net/{iface}/address"))

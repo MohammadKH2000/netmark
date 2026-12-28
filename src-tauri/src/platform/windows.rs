@@ -293,7 +293,12 @@ pub async fn get_pc_link_info() -> PcLinkInfo {
     let is_usb_tether = ["rndis", "remote ndis", "usbncm", "internet sharing", "pdanet"]
         .iter()
         .any(|tok| desc_low.contains(tok));
-    let link_type = if iface_low.contains("wi-fi") || desc_low.contains("wireless") || desc_low.contains("802.11") {
+    let link_type = if iface_low.contains("wi-fi")
+        || iface_low.contains("wlan")
+        || iface_low.contains("wifi")
+        || desc_low.contains("wireless")
+        || desc_low.contains("802.11")
+    {
         "wifi"
     } else if !iface_low.is_empty() {
         "ethernet"

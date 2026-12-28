@@ -46,6 +46,12 @@ export function IncidentsPanel({ incidents, onClear }: Props) {
           tip: t("tipIncCauseWifi"),
           cls: "bg-[#f0883e]/15 text-[var(--text-orange)] border-[#f0883e]/30",
         };
+      case "local_lan":
+        return {
+          label: t("causeLocalLan"),
+          tip: t("tipIncCauseWifi"),
+          cls: "bg-[#f0883e]/15 text-[var(--text-orange)] border-[#f0883e]/30",
+        };
       case "isp":
         return {
           label: t("causeIsp"),
@@ -88,7 +94,7 @@ export function IncidentsPanel({ incidents, onClear }: Props) {
           <BidiText text={t("incidentsEmpty")} />
         </div>
       ) : (
-        <div className="flex-1 overflow-y-auto flex flex-col gap-1.5 pr-1">
+        <div className="flex-1 overflow-y-auto flex flex-col gap-1.5 pe-1">
           {sorted.map((inc) => {
             const km = kindMeta(inc.kind);
             const cm = causeMeta(inc.cause);

@@ -552,7 +552,7 @@ function AppShell() {
     return info;
   };
 
-  const chOptions = ["11", "1", "6", "0"];
+  const chOptions = ["1", "6", "11", "0"];
   if (!chOptions.includes(channel) && channel !== "?") chOptions.push(channel);
 
   return (
@@ -812,7 +812,13 @@ function AppView(p: ViewProps) {
     activeProfile?.driver === "jointelly_mt6890" &&
     (p.telemetry?.status === "connected" || p.telemetry?.status === "no_wan");
 
-  const wfIface = p.wifiCheckResult?.interface ?? p.wifiScan?.interface ?? null;
+  const latestWifi = (() => {
+    if (p.wifiScan && p.wifiCheckResult) {
+      return p.wifiScan.timestamp >= p.wifiCheckResult.timestamp ? p.wifiScan : p.wifiCheckResult;
+    }
+    return p.wifiCheckResult ?? p.wifiScan ?? null;
+  })();
+  const wfIface = latestWifi?.interface ?? null;
 
   return (
     <div className="flex h-full flex-col bg-[var(--bg-app)] text-[var(--text-primary)]">
@@ -852,7 +858,7 @@ function AppView(p: ViewProps) {
                   <div className="text-[13.5px] font-bold text-[var(--text-strong)] truncate">
                     <bdi dir="ltr">
                       {effectiveLink?.is_usb_tether
-                        ? "USB Tether"
+                        ? t("usbTether")
                         : effectiveLink?.link_type === "wifi"
                           ? `Wi-Fi${effectiveLink.speed ? ` · ${effectiveLink.speed}` : ""}`
                           : effectiveLink?.link_type === "ethernet"
@@ -903,7 +909,9 @@ function AppView(p: ViewProps) {
                     </div>
                     <div className="text-[10.5px] text-[var(--text-dim)] truncate">
                       {isMt6890Connected
-                        ? `${p.telemetry?.rf.rsrp_dbm != null ? `${p.telemetry.rf.rsrp_dbm.toFixed(0)} dBm` : t("connected")}`
+                        ? p.telemetry?.status === "no_wan"
+                          ? t("noWan")
+                          : `${p.telemetry?.rf.rsrp_dbm != null ? `${p.telemetry.rf.rsrp_dbm.toFixed(0)} dBm` : t("connected")}`
                         : activeProfile
                           ? (() => {
                               const dl =
@@ -1039,21 +1047,21 @@ function AppView(p: ViewProps) {
                   className="grid grid-cols-2 sm:grid-cols-5 gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-3 py-2 font-mono-num text-[11.5px]"
                 >
                   <div>
-                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">DL</div>
+                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("dlLabel")}</div>
                     <div className="font-bold text-[var(--text-success)]">{p.quickResult.dl_mbps.toFixed(1)} Mbps</div>
                   </div>
                   <div>
-                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">UL</div>
+                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("ulLabel")}</div>
                     <div className="font-bold text-[var(--text-accent)]">{p.quickResult.ul_mbps.toFixed(1)} Mbps</div>
                   </div>
                   <div>
-                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">Local</div>
+                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("localLabel")}</div>
                     <div className="font-semibold text-[var(--text-primary)]">
                       {p.quickResult.gw_avg_ms != null ? `${p.quickResult.gw_avg_ms.toFixed(1)} ms` : "—"}
                     </div>
                   </div>
                   <div>
-                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">WAN</div>
+                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("wanLabel")}</div>
                     <div className="font-semibold text-[var(--text-primary)]">
                       {p.quickResult.wan_avg_ms != null ? `${p.quickResult.wan_avg_ms.toFixed(1)} ms` : "—"}
                     </div>
@@ -1139,52 +1147,78 @@ function AppView(p: ViewProps) {
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2">
-                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2.5 py-2">
-                  <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("linkSignal")}</div>
-                  <div dir="ltr" className="font-mono-num text-[13px] font-bold text-[var(--text-strong)]">
-                    {wfIface?.rssi_dbm != null
-                      ? `${wfIface.rssi_dbm} dBm`
-                      : wfIface?.signal_pct != null
-                        ? `${wfIface.signal_pct}%`
-                        : "—"}
-                  </div>
-                </div>
-                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2.5 py-2">
-                  <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("linkRates")}</div>
-                  <div dir="ltr" className="font-mono-num text-[13px] font-bold text-[var(--text-strong)]">
-                    {wfIface?.rx_rate_mbps != null || wfIface?.tx_rate_mbps != null
-                      ? `${wfIface?.rx_rate_mbps?.toFixed(0) ?? "—"}/${wfIface?.tx_rate_mbps?.toFixed(0) ?? "—"}`
-                      : effectiveLink?.speed || "—"}
-                  </div>
-                </div>
-                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2.5 py-2">
-                  <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("linkChannel")}</div>
-                  <div dir="ltr" className="font-mono-num text-[13px] font-bold text-[var(--text-strong)]">
-                    {wfIface?.channel != null ? `Ch ${wfIface.channel}` : "—"}
-                  </div>
-                </div>
-                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2.5 py-2">
-                  <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("linkDrops24h")}</div>
-                  <div dir="ltr" className="font-mono-num text-[13px] font-bold text-[var(--text-strong)]">
-                    {p.wifiCheckResult != null ? p.wifiCheckResult.drops_24h : "—"}
-                  </div>
-                </div>
-                {p.wifiCheckResult?.asym_db != null && (
-                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2.5 py-2">
-                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("linkAsym")}</div>
+                <Tip title={t("tipColPcRssiTitle")} body={t("tipColPcRssiBody")}>
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2.5 py-2 cursor-help">
+                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("linkSignal")}</div>
                     <div dir="ltr" className="font-mono-num text-[13px] font-bold text-[var(--text-strong)]">
-                      {p.wifiCheckResult.asym_db >= 0 ? "+" : ""}
-                      {p.wifiCheckResult.asym_db.toFixed(1)} dB
+                      {wfIface?.rssi_dbm != null
+                        ? `${wfIface.rssi_dbm} dBm`
+                        : wfIface?.signal_pct != null
+                          ? `${wfIface.signal_pct}%`
+                          : "—"}
                     </div>
                   </div>
+                </Tip>
+                <Tip title={t("tipColRxTxTitle")} body={t("tipColRxTxBody")}>
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2.5 py-2 cursor-help">
+                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("linkRates")}</div>
+                    <div dir="ltr" className="font-mono-num text-[13px] font-bold text-[var(--text-strong)]">
+                      {wfIface?.rx_rate_mbps != null || wfIface?.tx_rate_mbps != null
+                        ? `${wfIface?.rx_rate_mbps?.toFixed(0) ?? "—"}/${wfIface?.tx_rate_mbps?.toFixed(0) ?? "—"} Mbps`
+                        : effectiveLink?.speed || "—"}
+                    </div>
+                  </div>
+                </Tip>
+                <Tip title={t("tipColChTitle")} body={t("tipColChBody")}>
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2.5 py-2 cursor-help">
+                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("linkChannel")}</div>
+                    <div dir="ltr" className="font-mono-num text-[13px] font-bold text-[var(--text-strong)]">
+                      {wfIface?.channel != null ? `Ch ${wfIface.channel}` : "—"}
+                    </div>
+                  </div>
+                </Tip>
+                <Tip title={t("tipColDropsTitle")} body={t("tipColDropsBody")}>
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2.5 py-2 cursor-help">
+                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("linkDrops24h")}</div>
+                    <div dir="ltr" className="font-mono-num text-[13px] font-bold text-[var(--text-strong)]">
+                      {p.wifiCheckResult != null ? p.wifiCheckResult.drops_24h : "—"}
+                    </div>
+                  </div>
+                </Tip>
+                {p.wifiCheckResult?.asym_db != null && (
+                  <Tip title={t("tipAimAsymTitle")} body={t("tipAimAsymBody")}>
+                    <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2.5 py-2 cursor-help">
+                      <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("linkAsym")}</div>
+                      <div
+                        dir="ltr"
+                        className={`font-mono-num text-[13px] font-bold ${
+                          Math.abs(p.wifiCheckResult.asym_db) > 10
+                            ? "text-[var(--text-warn)]"
+                            : "text-[var(--text-strong)]"
+                        }`}
+                      >
+                        {p.wifiCheckResult.asym_db >= 0 ? "+" : ""}
+                        {p.wifiCheckResult.asym_db.toFixed(1)} dB
+                      </div>
+                    </div>
+                  </Tip>
                 )}
                 {p.wifiCheckResult?.chain_spread_db != null && (
-                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2.5 py-2">
-                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("linkSpread")}</div>
-                    <div dir="ltr" className="font-mono-num text-[13px] font-bold text-[var(--text-strong)]">
-                      {p.wifiCheckResult.chain_spread_db} dB
+                  <Tip title={t("tipAimSpreadTitle")} body={t("tipAimSpreadBody")}>
+                    <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2.5 py-2 cursor-help">
+                      <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("linkSpread")}</div>
+                      <div
+                        dir="ltr"
+                        className={`font-mono-num text-[13px] font-bold ${
+                          p.wifiCheckResult.chain_spread_db > 10
+                            ? "text-[var(--text-warn)]"
+                            : "text-[var(--text-strong)]"
+                        }`}
+                      >
+                        {p.wifiCheckResult.chain_spread_db} dB
+                      </div>
                     </div>
-                  </div>
+                  </Tip>
                 )}
               </div>
 
@@ -1198,7 +1232,7 @@ function AppView(p: ViewProps) {
               )}
             </section>
 
-            <VerdictCards verdicts={p.wifiCheckResult?.verdicts ?? p.wifiScan?.verdicts ?? []} />
+            <VerdictCards verdicts={latestWifi?.verdicts ?? []} />
           </>
         )}
 
@@ -1414,7 +1448,11 @@ function AppView(p: ViewProps) {
                     <div className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
                       <KeyRound className="h-4 w-4 text-[var(--text-warn)] shrink-0" />
                       <span>
-                        {p.telemetry?.status === "auth_required" ? t("tipConfigLoginBody") : t("unreachable")}
+                        {p.telemetry?.status === "auth_required"
+                          ? t("tipConfigLoginBody")
+                          : p.telemetry == null
+                            ? t("connecting")
+                            : t("unreachable")}
                       </span>
                     </div>
                     <div className="flex items-center gap-1.5">

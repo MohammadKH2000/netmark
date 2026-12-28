@@ -179,7 +179,7 @@ pub fn build_channel_map(scan: &WifiScanResult, wf: &WifiInterfaceInfo) -> Chann
         }
     }
 
-    let mut scores_5g: Vec<(u32, u32)> = Vec::new();
+    let mut scores_5g: Vec<(u32, u32, u8)> = Vec::new();
     let mut band_5g = Vec::with_capacity(set_5g.len());
     for ch in set_5g {
         let mut ap_count = 0usize;
@@ -204,7 +204,8 @@ pub fn build_channel_map(scan: &WifiScanResult, wf: &WifiInterfaceInfo) -> Chann
         if is_current && max_util.is_none() {
             max_util = scan.active_ch_util_pct;
         }
-        scores_5g.push((ch, penalty));
+        let prefer_current = if is_current { 0u8 } else { 1u8 };
+        scores_5g.push((ch, penalty, prefer_current));
         band_5g.push(ChannelBucket {
             channel: ch,
             band: "5 GHz".to_string(),
@@ -218,9 +219,9 @@ pub fn build_channel_map(scan: &WifiScanResult, wf: &WifiInterfaceInfo) -> Chann
         });
     }
 
-    scores_5g.sort_by_key(|&(ch, pen)| (pen, ch));
+    scores_5g.sort_by_key(|&(ch, pen, pref)| (pen, pref, ch));
     let recommended_5g: Vec<u32> = if scan.scan_available {
-        scores_5g.iter().take(3).map(|&(ch, _)| ch).collect()
+        scores_5g.iter().take(3).map(|&(ch, _, _)| ch).collect()
     } else {
         Vec::new()
     };
@@ -245,6 +246,26 @@ pub fn build_channel_map(scan: &WifiScanResult, wf: &WifiInterfaceInfo) -> Chann
     }
 }
 
+fn severity_rank(s: &str) -> u8 {
+    match s {
+        "bad" => 0,
+        "warn" => 1,
+        "info" => 2,
+        "good" => 3,
+        _ => 4,
+    }
+}
+
+/// Optional router-side telemetry passed to Wi-Fi verdict evaluation for richer,
+/// directional diagnostics (exact dBm values & per-chain antenna readings).
+#[derive(Debug, Clone, Default)]
+pub struct WifiVerdictExtra<'a> {
+    pub asym_db: Option<f64>,
+    pub chain_spread_db: Option<i32>,
+    pub router_rssi_avg_dbm: Option<f64>,
+    pub router_rssi_raw: &'a str,
+}
+
 /// Evaluate plain-English Wi-Fi diagnostic verdicts (localized on the frontend via `id` + `params`).
 pub fn evaluate_wifi_verdicts(
     wf: &WifiInterfaceInfo,
@@ -253,6 +274,27 @@ pub fn evaluate_wifi_verdicts(
     gw_ping: Option<&PingStats>,
     asym_db: Option<f64>,
     chain_spread_db: Option<i32>,
+) -> Vec<DiagnosticVerdict> {
+    evaluate_wifi_verdicts_detailed(
+        wf,
+        scan,
+        ev,
+        gw_ping,
+        &WifiVerdictExtra {
+            asym_db,
+            chain_spread_db,
+            router_rssi_avg_dbm: None,
+            router_rssi_raw: "",
+        },
+    )
+}
+
+pub fn evaluate_wifi_verdicts_detailed(
+    wf: &WifiInterfaceInfo,
+    scan: &WifiScanResult,
+    ev: &WlanEventsSummary,
+    gw_ping: Option<&PingStats>,
+    extra: &WifiVerdictExtra<'_>,
 ) -> Vec<DiagnosticVerdict> {
     let mut out = Vec::new();
     if !wf.connected {
@@ -281,22 +323,40 @@ pub fn evaluate_wifi_verdicts(
         }
     }
 
-    // 3. Crowded 2.4 GHz channel with better non-overlapping recommendation
+    // 3. 2.4 GHz congestion: strictly separate neighbor AP overlap from high airtime busy %.
     if let Some(cur_ch) = wf.channel {
         let is_2g = cur_ch <= 14 && !wf.band.contains('5');
         let best_2g = scan.cleanest_2g_channels.first().copied();
-        let crowded = scan.competing_overlap_2g >= 3
-            || scan.active_ch_util_pct.map(|u| u >= 60).unwrap_or(false);
-        if is_2g && scan.scan_available && crowded {
-            if let Some(best) = best_2g {
-                if best != cur_ch {
+        if is_2g {
+            if scan.scan_available && scan.competing_overlap_2g >= 3 {
+                if let Some(best) = best_2g {
+                    if best != cur_ch {
+                        out.push(DiagnosticVerdict::new(
+                            "channel_crowded",
+                            "warn",
+                            &[
+                                ("ch", cur_ch.to_string()),
+                                ("best", best.to_string()),
+                                ("count", scan.competing_overlap_2g.to_string()),
+                            ],
+                        ));
+                    }
+                }
+            } else if let Some(util) = scan.active_ch_util_pct {
+                if util >= 60 {
+                    // Airtime is busy even with few/zero overlapping neighbor APs:
+                    // likely own-network load or non-Wi-Fi interference (Bluetooth, microwaves).
+                    let hint_ch = best_2g
+                        .filter(|&b| b != cur_ch)
+                        .unwrap_or(if cur_ch == 1 { 11 } else { 1 });
                     out.push(DiagnosticVerdict::new(
-                        "channel_crowded",
-                        "warn",
+                        "channel_busy",
+                        if util >= 80 { "bad" } else { "warn" },
                         &[
                             ("ch", cur_ch.to_string()),
-                            ("best", best.to_string()),
+                            ("util", util.to_string()),
                             ("count", scan.competing_overlap_2g.to_string()),
+                            ("best", hint_ch.to_string()),
                         ],
                     ));
                 }
@@ -304,7 +364,7 @@ pub fn evaluate_wifi_verdicts(
         }
     }
 
-    // 4. Frequent disconnects in last 24h
+    // 4. Frequent unexpected disconnects in last 24h
     if ev.disc >= 3 {
         out.push(DiagnosticVerdict::new(
             "drops_frequent",
@@ -313,51 +373,87 @@ pub fn evaluate_wifi_verdicts(
         ));
     }
 
-    // 5. Router/client RF asymmetry (when optional modem reports it)
-    if let Some(asym) = asym_db {
+    // 5. Router/client RF asymmetry — directional with exact dBm values & targeted fix!
+    // Sign convention: asym = pc_rssi - router_rssi.
+    // Positive => router hears PC weaker (weak client TX / battery saver / obstacle).
+    // Negative => PC hears router weaker (router TX / antenna / local interference).
+    if let Some(asym) = extra.asym_db {
         if asym.abs() > 10.0 {
+            let pc_str = wf
+                .rssi_dbm
+                .map(|v| format!("{v}"))
+                .unwrap_or_else(|| "—".to_string());
+            let rtr_str = extra
+                .router_rssi_avg_dbm
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "—".to_string());
+            let id = if asym > 0.0 {
+                "asym_pc_tx_weak"
+            } else {
+                "asym_router_tx_weak"
+            };
             out.push(DiagnosticVerdict::new(
-                "asym_high",
-                "warn",
-                &[("asym", format!("{asym:.1}"))],
+                id,
+                if asym.abs() >= 18.0 { "bad" } else { "warn" },
+                &[
+                    ("asym", format!("{:.1}", asym.abs())),
+                    ("pc_rssi", pc_str),
+                    ("rtr_rssi", rtr_str),
+                ],
             ));
         }
     }
 
-    // 6. Router antenna chain imbalance
-    if let Some(spread) = chain_spread_db {
+    // 6. Router antenna chain imbalance (include raw per-chain dBm readings)
+    if let Some(spread) = extra.chain_spread_db {
         if spread > 10 {
+            let chains = if extra.router_rssi_raw.trim().is_empty() {
+                "—".to_string()
+            } else {
+                extra.router_rssi_raw.trim().to_string()
+            };
             out.push(DiagnosticVerdict::new(
                 "spread_high",
-                "warn",
-                &[("spread", spread.to_string())],
+                if spread >= 18 { "bad" } else { "warn" },
+                &[("spread", spread.to_string()), ("chains", chains)],
             ));
         }
     }
 
-    // 7. Notice if OS scan returned 0 neighbors
+    // 7. Notice if OS scan returned 0 BSSIDs at all
     if !scan.scan_available && out.is_empty() {
         out.push(DiagnosticVerdict::new("scan_unavailable", "info", &[]));
     }
 
-    // 8. All clear verdict
+    // 8. All-clear verdict: never claim "steady — ms" when no router ping was performed.
     if out.is_empty() {
-        let gw_ms = gw_ping
-            .and_then(|g| g.avg_ms)
-            .map(|v| format!("{v:.0}"))
-            .unwrap_or_else(|| "—".to_string());
-        out.push(DiagnosticVerdict::new(
-            "wifi_solid",
-            "good",
-            &[("gw_ms", gw_ms)],
-        ));
+        if let Some(gw_avg) = gw_ping.and_then(|g| g.avg_ms) {
+            out.push(DiagnosticVerdict::new(
+                "wifi_solid",
+                "good",
+                &[("gw_ms", format!("{gw_avg:.0}"))],
+            ));
+        } else {
+            let rssi = wf
+                .rssi_dbm
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "—".to_string());
+            out.push(DiagnosticVerdict::new(
+                "wifi_scan_clean",
+                "good",
+                &[("rssi", rssi)],
+            ));
+        }
     }
 
-    out.truncate(3);
+    // Prioritize critical issues BEFORE truncating so a `bad` verdict is never hidden.
+    out.sort_by_key(|v| severity_rank(&v.severity));
+    out.truncate(4);
     out
 }
 
 /// Evaluate plain-English benchmark verdicts isolating local Wi-Fi vs ISP/bufferbloat.
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_bench_verdicts(
     gw_ping: &PingStats,
     wan_ping: &PingStats,
@@ -367,20 +463,62 @@ pub fn evaluate_bench_verdicts(
     gw_ul_bloat: Option<f64>,
     bloat_grade: &str,
 ) -> Vec<DiagnosticVerdict> {
+    evaluate_bench_verdicts_full(
+        gw_ping,
+        wan_ping,
+        None,
+        None,
+        dl_bloat,
+        ul_bloat,
+        gw_dl_bloat,
+        gw_ul_bloat,
+        bloat_grade,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_bench_verdicts_full(
+    gw_ping: &PingStats,
+    wan_ping: &PingStats,
+    dl_mbps: Option<f64>,
+    ul_mbps: Option<f64>,
+    dl_bloat: Option<f64>,
+    ul_bloat: Option<f64>,
+    gw_dl_bloat: Option<f64>,
+    gw_ul_bloat: Option<f64>,
+    bloat_grade: &str,
+) -> Vec<DiagnosticVerdict> {
     let mut out = Vec::new();
 
-    if gw_ping.loss_pct >= 2.0 {
+    let gw_icmp_blocked = gw_ping.loss_pct >= 100.0 && wan_ping.loss_pct < 100.0;
+    if gw_icmp_blocked {
+        out.push(DiagnosticVerdict::new("gw_icmp_blocked", "info", &[]));
+    } else if gw_ping.loss_pct >= 2.0 {
         out.push(DiagnosticVerdict::new(
             "packet_loss",
             if gw_ping.loss_pct >= 10.0 { "bad" } else { "warn" },
             &[("loss", format!("{:.1}", gw_ping.loss_pct))],
         ));
-    } else if wan_ping.loss_pct >= 2.0 {
+    }
+
+    // Report WAN packet loss independently if it significantly exceeds local loss (or GW is fine/blocked).
+    if wan_ping.loss_pct >= 2.0
+        && (gw_icmp_blocked || gw_ping.loss_pct < 2.0 || wan_ping.loss_pct >= gw_ping.loss_pct + 5.0)
+    {
         out.push(DiagnosticVerdict::new(
             "isp_spike",
             if wan_ping.loss_pct >= 10.0 { "bad" } else { "warn" },
             &[("loss", format!("{:.1}", wan_ping.loss_pct))],
         ));
+    }
+
+    // Failed throughput test must never be labeled "Connection looks healthy".
+    let failed_throughput = match (dl_mbps, ul_mbps) {
+        (Some(d), Some(u)) => d <= 0.0 && u <= 0.0,
+        _ => false,
+    } || bloat_grade.eq_ignore_ascii_case("N/A");
+    if failed_throughput {
+        out.push(DiagnosticVerdict::new("speedtest_failed", "warn", &[]));
     }
 
     let worst_bloat = match (dl_bloat, ul_bloat) {
@@ -389,6 +527,7 @@ pub fn evaluate_bench_verdicts(
         (None, Some(b)) => Some(b),
         (None, None) => None,
     };
+    let gw_bloat_measured = gw_dl_bloat.is_some() || gw_ul_bloat.is_some();
     let worst_gw_bloat = match (gw_dl_bloat, gw_ul_bloat) {
         (Some(a), Some(b)) => a.max(b),
         (Some(a), None) => a,
@@ -396,34 +535,69 @@ pub fn evaluate_bench_verdicts(
         (None, None) => 0.0,
     };
 
+    // Align warning threshold with Grade C boundary (> 75 ms), bad at Grade D/F (> 150 ms).
     if let Some(bloat) = worst_bloat {
-        if bloat > 120.0 {
-            let id = if worst_gw_bloat <= 15.0 && gw_ping.avg_ms.unwrap_or(0.0) <= 10.0 {
+        if bloat > 75.0 {
+            let local_clean = gw_bloat_measured
+                && gw_ping.avg_ms.map(|g| g <= 10.0).unwrap_or(false)
+                && worst_gw_bloat <= 15.0;
+            let id = if local_clean {
                 "isp_bloat_high"
             } else {
                 "bufferbloat_high"
             };
+            let dl_str = dl_bloat
+                .map(|v| format!("+{v:.0}"))
+                .unwrap_or_else(|| "—".to_string());
+            let ul_str = ul_bloat
+                .map(|v| format!("+{v:.0}"))
+                .unwrap_or_else(|| "—".to_string());
             out.push(DiagnosticVerdict::new(
                 id,
-                if bloat > 250.0 { "bad" } else { "warn" },
+                if bloat > 150.0 { "bad" } else { "warn" },
                 &[
                     ("bloat_ms", format!("{bloat:.0}")),
+                    ("dl_bloat", dl_str),
+                    ("ul_bloat", ul_str),
                     ("grade", bloat_grade.to_string()),
                 ],
             ));
         }
     }
 
+    // Idle high ISP jitter is always worth showing, even alongside bufferbloat.
     if let (Some(gw_avg), Some(wan_jit)) = (gw_ping.avg_ms, wan_ping.jitter_ms) {
-        if gw_avg <= 8.0 && gw_ping.loss_pct == 0.0 && wan_jit >= 25.0 && out.is_empty() {
+        if gw_avg <= 8.0 && gw_ping.loss_pct == 0.0 && wan_jit >= 25.0 {
             out.push(DiagnosticVerdict::new(
                 "isp_jitter",
-                "warn",
+                if wan_jit >= 50.0 { "bad" } else { "warn" },
                 &[
                     ("gw_ms", format!("{gw_avg:.0}")),
                     ("jit_ms", format!("{wan_jit:.0}")),
                 ],
             ));
+        }
+    }
+
+    // High local router idle latency/jitter should not fall through to "healthy".
+    if !gw_icmp_blocked {
+        if let Some(gw_avg) = gw_ping.avg_ms {
+            if gw_avg >= 20.0 || gw_ping.jitter_ms.map(|j| j >= 10.0).unwrap_or(false) {
+                out.push(DiagnosticVerdict::new(
+                    "local_latency_high",
+                    if gw_avg >= 50.0 { "bad" } else { "warn" },
+                    &[
+                        ("gw_ms", format!("{gw_avg:.0}")),
+                        (
+                            "jit_ms",
+                            gw_ping
+                                .jitter_ms
+                                .map(|j| format!("{j:.0}"))
+                                .unwrap_or_else(|| "0".to_string()),
+                        ),
+                    ],
+                ));
+            }
         }
     }
 
@@ -442,7 +616,8 @@ pub fn evaluate_bench_verdicts(
         ));
     }
 
-    out.truncate(3);
+    out.sort_by_key(|v| severity_rank(&v.severity));
+    out.truncate(4);
     out
 }
 
@@ -458,12 +633,17 @@ pub fn redact_sensitive_text(input: &str, extra_secrets: &[&str]) -> String {
     for secret in extra_secrets {
         let trimmed = secret.trim();
         if !trimmed.is_empty() && trimmed.len() >= 2 {
-            out = out.replace(trimmed, "[redacted]");
+            // Case-insensitive literal match so "HomeNet" also redacts "homenet".
+            if let Ok(re_sec) = Regex::new(&format!("(?i){}", regex::escape(trimmed))) {
+                out = re_sec.replace_all(&out, "[redacted]").into_owned();
+            } else {
+                out = out.replace(trimmed, "[redacted]");
+            }
         }
     }
 
     let re_url = RE_URL_AUTH.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:https?|socks5h?)://[^\s)\]>]+").expect("valid regex")
+        Regex::new(r"(?i)(?:\b(?:https?|socks5h?)://[^\s)\]>]+|\b[^\s:/@]+:[^\s/@]+@[^\s)\]>]+)").expect("valid regex")
     });
     out = re_url.replace_all(&out, "[redacted-url]").into_owned();
 
@@ -533,9 +713,20 @@ pub fn build_shareable_report(input: ShareableReportInput<'_>) -> String {
     if let Some(wf) = input.latest_wifi {
         lines.push(String::new());
         lines.push("**Latest Wi-Fi Check**".to_string());
+        let ch_display = match wf.get("wifi_channel") {
+            Some(Value::Number(n)) => format!("Ch {n}"),
+            Some(Value::String(s)) if !s.trim().is_empty() => {
+                if s.trim().to_ascii_lowercase().starts_with("ch") {
+                    s.trim().to_string()
+                } else {
+                    format!("Ch {}", s.trim())
+                }
+            }
+            _ => "—".to_string(),
+        };
         lines.push(format!(
             "- Channel: {} · Signal: {} · Rates (RX/TX): {}/{} Mbps",
-            clean_val(wf.get("wifi_channel"), ""),
+            clean(ch_display),
             clean_val(wf.get("wifi_pc_rssi_dbm"), " dBm"),
             clean_val(wf.get("wifi_rx_mbps"), ""),
             clean_val(wf.get("wifi_tx_mbps"), ""),
@@ -581,17 +772,23 @@ pub fn build_shareable_report(input: ShareableReportInput<'_>) -> String {
         let drops = input.incidents.iter().filter(|i| i.kind == "drop").count();
         let spikes = input.incidents.iter().filter(|i| i.kind == "spike").count();
         let discs = input.incidents.iter().filter(|i| i.kind == "wifi_disconnect").count();
-        let local = input.incidents.iter().filter(|i| i.cause == "local_wifi").count();
+        let local = input
+            .incidents
+            .iter()
+            .filter(|i| i.cause == "local_wifi" || i.cause == "local_lan")
+            .count();
         let isp = input.incidents.iter().filter(|i| i.cause == "isp").count();
+        let unknown = input.incidents.len().saturating_sub(local + isp);
         lines.push(String::new());
         lines.push(format!(
-            "**Recorded Incidents ({} total):** {} drops, {} spikes, {} disconnects (Local Wi-Fi: {}, ISP/Tower: {})",
+            "**Recorded Incidents ({} total):** {} drops, {} spikes, {} disconnects (Local: {}, ISP/Tower: {}, Unknown: {})",
             input.incidents.len(),
             drops,
             spikes,
             discs,
             local,
-            isp
+            isp,
+            unknown
         ));
     }
 

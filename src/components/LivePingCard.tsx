@@ -173,7 +173,7 @@ export function LivePingCard({
               </strong>
               {gwStats && (
                 <span className="text-[var(--text-dim)]">
-                  {gwStats.avg != null ? `avg ${gwStats.avg.toFixed(1)} · ` : ""}
+                  {gwStats.avg != null ? `${t("avgShort")} ${gwStats.avg.toFixed(1)} · ` : ""}
                   {gwStats.loss.toFixed(0)}%
                 </span>
               )}
@@ -196,7 +196,7 @@ export function LivePingCard({
               {wanStats && (
                 <span className="text-[var(--text-dim)]">
                   {wanStats.avg != null
-                    ? `avg ${wanStats.avg.toFixed(1)}${wanStats.jit != null ? ` · jit ${wanStats.jit.toFixed(1)}` : ""} · `
+                    ? `${t("avgShort")} ${wanStats.avg.toFixed(1)}${wanStats.jit != null ? ` · ${t("jitShort")} ${wanStats.jit.toFixed(1)}` : ""} · `
                     : ""}
                   {wanStats.loss.toFixed(0)}%
                 </span>

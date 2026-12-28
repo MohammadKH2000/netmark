@@ -264,27 +264,44 @@ pub fn parse_netsh_scan(out: &str, active_bssid: &str, active_channel: Option<u3
     build_wifi_scan_result(bssids, active_bssid, active_channel)
 }
 
+fn parse_mac_bytes(bssid: &str) -> Option<[u8; 6]> {
+    let hex: String = bssid
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect();
+    if hex.len() != 12 {
+        return None;
+    }
+    let mut out = [0u8; 6];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// True if two BSSIDs belong to the same physical radio (virtual SSIDs typically
+/// share bytes 0..5 with only the locally-administered bit 0x02 flipped on byte 0).
+fn is_same_radio_bssid(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Some(ba), Some(bb)) = (parse_mac_bytes(a), parse_mac_bytes(b)) {
+        (ba[0] & 0xFD) == (bb[0] & 0xFD) && ba[1..5] == bb[1..5]
+    } else {
+        false
+    }
+}
+
 pub fn build_wifi_scan_result(
     bssids: Vec<WifiNeighbor>,
     active_bssid: &str,
     active_channel: Option<u32>,
 ) -> WifiScanResult {
     let active_low = active_bssid.to_lowercase();
-    let own_prefix = if active_low.is_ascii() && active_low.len() >= 8 {
-        &active_low[3..8]
-    } else {
-        ""
-    };
 
     let neighbors: Vec<WifiNeighbor> = bssids
         .iter()
-        .filter(|b| {
-            b.bssid != active_low
-                && !(own_prefix.len() == 5
-                    && b.bssid.is_ascii()
-                    && b.bssid.len() >= 8
-                    && &b.bssid[3..8] == own_prefix)
-        })
+        .filter(|b| !is_same_radio_bssid(&b.bssid.to_lowercase(), &active_low))
         .cloned()
         .collect();
 
@@ -294,7 +311,7 @@ pub fn build_wifi_scan_result(
         if ach <= 14 {
             for n in &neighbors {
                 if let Some(ch) = n.channel {
-                    if (1..=14).contains(&ch) {
+                    if (1..=14).contains(&ch) && !n.band.contains('5') {
                         if ch == ach {
                             same_ch += 1;
                         }
@@ -307,14 +324,16 @@ pub fn build_wifi_scan_result(
         }
     }
 
-    let (cleanest_2g_channels, scan_available) = if !neighbors.is_empty() {
-        let mut scores: Vec<(u32, u32)> = [1u32, 6, 11]
+    // A scan succeeded as long as the OS returned at least one BSSID (even just our own AP).
+    let scan_available = !bssids.is_empty();
+    let cleanest_2g_channels = if scan_available {
+        let mut scores: Vec<(u32, u32, u8)> = [1u32, 6, 11]
             .iter()
             .map(|&cand| {
                 let mut penalty = 0u32;
                 for n in &neighbors {
                     if let Some(ch) = n.channel {
-                        if (1..=14).contains(&ch) {
+                        if (1..=14).contains(&ch) && !n.band.contains('5') {
                             let dist = (ch as i32 - cand as i32).unsigned_abs();
                             if dist <= 3 {
                                 let sig = n.signal_pct.unwrap_or(50);
@@ -323,18 +342,21 @@ pub fn build_wifi_scan_result(
                         }
                     }
                 }
-                (cand, penalty)
+                // On ties, prefer the user's current non-overlapping channel so we never
+                // tell someone on a quiet Ch 11 to switch to Ch 1.
+                let prefer_current = if active_channel == Some(cand) { 0u8 } else { 1u8 };
+                (cand, penalty, prefer_current)
             })
             .collect();
-        scores.sort_by_key(|&(cand, pen)| (pen, cand));
-        (scores.into_iter().map(|(c, _)| c).collect(), true)
+        scores.sort_by_key(|&(cand, pen, pref)| (pen, pref, cand));
+        scores.into_iter().map(|(c, _, _)| c).collect()
     } else {
-        (Vec::new(), false)
+        Vec::new()
     };
 
     let active_ch_util_pct = bssids
         .iter()
-        .find(|b| b.bssid == active_low && b.util_pct.is_some())
+        .find(|b| b.bssid.eq_ignore_ascii_case(&active_low) && b.util_pct.is_some())
         .and_then(|b| b.util_pct);
 
     WifiScanResult {
@@ -655,12 +677,15 @@ pub fn parse_linux_wlan_journal(out: &str) -> WlanEventsSummary {
         if line.contains("CTRL-EVENT-CONNECTED") {
             conn += 1;
         } else if line.contains("CTRL-EVENT-DISCONNECTED") {
-            disc += 1;
             let code = re_reason
                 .captures(line)
                 .and_then(|c| c.get(1))
                 .and_then(|m| m.as_str().parse::<i64>().ok())
                 .unwrap_or(0);
+            let local_leave = code == 3 && line.contains("locally_generated=1");
+            if !local_leave {
+                disc += 1;
+            }
             let desc = decode_ieee80211_reason(code);
             let reason = if !desc.is_empty() {
                 format!("reason={code} ({desc})")

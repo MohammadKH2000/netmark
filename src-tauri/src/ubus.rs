@@ -888,7 +888,7 @@ pub fn extract_cellular_rf(snap: &ModemSnapshot) -> CellularRf {
     let ta = val_str(serving.and_then(|s| s.get("ta")));
 
     let nt_up = net_type.to_uppercase();
-    let is_nr_sa = matches!(nt_up.as_str(), "NR" | "5G" | "5G-SA");
+    let is_nr_sa = nt_up.contains("NR") || nt_up.contains("5G");
 
     let (rsrp_dbm, rsrq_db) = if is_nr_sa {
         let rp = parse_num(reg_nr.and_then(|n| n.get("qr_rsrp")))
@@ -919,7 +919,10 @@ pub fn extract_cellular_rf(snap: &ModemSnapshot) -> CellularRf {
         } else {
             (None, String::new())
         }
-    } else if let Some(v) = parse_num(reg_lte.and_then(|l| l.get("qr_sinr"))) {
+    } else if let Some(v) = parse_num(reg_lte.and_then(|l| l.get("qr_sinr"))).filter(|&s| {
+        let rp = parse_num(reg_lte.and_then(|l| l.get("qr_rsrp")));
+        !(s == 0.0 && rp == Some(0.0))
+    }) {
         (Some(v), "cellReg".to_string())
     } else if let Some(v) = parse_num(dev_lte.and_then(|l| l.get("sinr"))) {
         (Some(v), "devInfo".to_string())
