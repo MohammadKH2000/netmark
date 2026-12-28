@@ -377,7 +377,7 @@ function AppShell() {
       listen<LagIncident>("lag-incident", (e) => {
         if (!mounted) return;
         setIncidents((prev) => [...prev.slice(-499), e.payload]);
-        setIncidentsCount((c) => c + 1);
+        setIncidentsCount((c) => Math.min(500, c + 1));
       }),
       listen<WifiScanOnlyResult>("wifi-scan-result", (e) => {
         if (!mounted) return;
@@ -1047,7 +1047,7 @@ function AppView(p: ViewProps) {
                     </div>
                   </div>
                   <div>
-                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">Grade</div>
+                    <div className="text-[9.5px] uppercase text-[var(--text-dim)]">{t("colGrade")}</div>
                     <div className="font-bold text-[var(--text-strong)]">{p.quickResult.bloat_grade}</div>
                   </div>
                 </div>
@@ -1220,7 +1220,9 @@ function AppView(p: ViewProps) {
                     value={p.secretsInfo.active_profile_id ?? ""}
                     onChange={(e) => {
                       if (e.target.value) {
-                        p.onSetActiveProfile(e.target.value).catch(() => {});
+                        p.onSetActiveProfile(e.target.value).catch((err) => {
+                          console.error("[set_active_modem_profile]", err);
+                        });
                       }
                     }}
                     className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] outline-none focus:border-[#388bfd]"
@@ -1242,7 +1244,9 @@ function AppView(p: ViewProps) {
                         : p.telemetry?.status === "auth_required"
                           ? "bg-[#d29922]/15 text-[var(--text-warn)]"
                           : activeProfile.driver === "jointelly_mt6890"
-                            ? "bg-[#f85149]/15 text-[var(--text-danger)]"
+                            ? p.telemetry == null
+                              ? "bg-[#1f6feb]/15 text-[var(--text-accent)]"
+                              : "bg-[#f85149]/15 text-[var(--text-danger)]"
                             : "bg-[#1f6feb]/15 text-[var(--text-accent)]"
                     }`}
                   >
@@ -1253,7 +1257,9 @@ function AppView(p: ViewProps) {
                       : p.telemetry?.status === "auth_required"
                         ? t("authRequired")
                         : activeProfile.driver === "jointelly_mt6890"
-                          ? t("modemOffline")
+                          ? p.telemetry == null
+                            ? t("connecting")
+                            : t("modemOffline")
                           : activeProfile.driver_label}
                   </span>
                 )}

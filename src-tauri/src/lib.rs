@@ -673,7 +673,10 @@ async fn perform_refresh(app: AppHandle, st: Arc<AppState>, mut silent: bool) {
                     (payload_opt, icon_info)
                 {
                     let _ = app.emit("telemetry-update", &payload);
-                    update_tray_icon(&app, &st, icon_color, bars, &tip).await;
+                    let lag_on = st.settings.read().await.lag_monitor_enabled;
+                    if !lag_on {
+                        update_tray_icon(&app, &st, icon_color, bars, &tip).await;
+                    }
                     if !st.flags.lock().await.busy {
                         if wan_down {
                             emit_busy_state(&app, &st, false, "No Cellular WAN", "#d29922", "", false).await;
@@ -1059,6 +1062,81 @@ async fn set_startup(enabled: bool) -> Result<bool, String> {
     Ok(platform::get_startup_enabled())
 }
 
+fn resolve_test_password(
+    explicit_pass: Option<String>,
+    store: &config::ModemsStore,
+    active_secrets: &config::ModemSecrets,
+    profile_id: Option<&str>,
+    target_host: &str,
+) -> Result<String, String> {
+    if let Some(p) = explicit_pass.filter(|s| !s.is_empty()) {
+        return Ok(p);
+    }
+    let normalized_target = validate_modem_ip(target_host).ok();
+    if let Some(pid) = profile_id.filter(|s| !s.is_empty()) {
+        if let Some(profile) = store.find_profile(pid) {
+            if !profile.password.is_empty() {
+                if normalized_target.as_deref() == Some(profile.host.as_str()) {
+                    return Ok(profile.password.clone());
+                }
+                return Err(
+                    "Host changed — enter the password for this address before testing connection."
+                        .to_string(),
+                );
+            }
+        }
+        return Ok(String::new());
+    }
+    if !active_secrets.modem_pass.is_empty()
+        && normalized_target.as_deref() == Some(active_secrets.modem_ip.as_str())
+    {
+        return Ok(active_secrets.modem_pass.clone());
+    }
+    Ok(String::new())
+}
+
+async fn reset_active_modem_runtime(
+    app: &AppHandle,
+    st: &Arc<AppState>,
+    active_secrets: &config::ModemSecrets,
+) {
+    st.ubus.invalidate().await;
+    {
+        let mut c = st.cached.lock().await;
+        c.refresh_epoch += 1;
+        c.has_state = false;
+        c.partial_err_streak = 0;
+        c.last_snap_err_sig.clear();
+        c.last_refresh_err.clear();
+        c.last_telemetry = None;
+    }
+    st.app_watch.lock().await.reset();
+    let watch_enabled = {
+        let s = st.settings.read().await;
+        s.app_watch_enabled && !s.app_watch_process.is_empty()
+    };
+    emit_app_watch_state(
+        app,
+        st,
+        AppWatchEvent {
+            enabled: watch_enabled,
+            label: String::new(),
+            active: false,
+            restore_in_s: None,
+        },
+    )
+    .await;
+    if active_secrets.modem_proxy.is_empty() {
+        let mut s = st.settings.write().await;
+        if s.with_proxy {
+            s.with_proxy = false;
+            let s_copy = s.clone();
+            let p_copy = st.paths.clone();
+            let _ = tokio::task::spawn_blocking(move || s_copy.save(&p_copy)).await;
+        }
+    }
+}
+
 #[tauri::command]
 async fn test_modem_connection(
     state: State<'_, Arc<AppState>>,
@@ -1068,21 +1146,20 @@ async fn test_modem_connection(
     driver: Option<ModemDriverKind>,
     profile_id: Option<String>,
 ) -> Result<TestConnectionResult, String> {
-    let effective_pass = match modem_pass {
-        Some(p) if !p.is_empty() => p,
-        _ => {
-            let store = state.modems.read().await;
-            if let Some(pid) = profile_id.as_deref().filter(|s| !s.is_empty()) {
-                store
-                    .find_profile(pid)
-                    .map(|p| p.password.clone())
-                    .unwrap_or_default()
-            } else {
-                state.secrets.read().await.modem_pass.clone()
-            }
-        }
-    };
     let effective_driver = driver.unwrap_or(ModemDriverKind::JointellyMt6890);
+    let effective_pass = if effective_driver == ModemDriverKind::JointellyMt6890 {
+        let store = state.modems.read().await;
+        let active_secrets = state.secrets.read().await;
+        resolve_test_password(
+            modem_pass,
+            &store,
+            &active_secrets,
+            profile_id.as_deref(),
+            &modem_ip,
+        )?
+    } else {
+        modem_pass.unwrap_or_default()
+    };
     Ok(modem::test_profile_connection(effective_driver, &modem_ip, &modem_user, &effective_pass).await)
 }
 
@@ -1093,10 +1170,21 @@ async fn save_modem_profile(
     profile: ModemProfileInput,
     set_active: bool,
 ) -> Result<SecretsPublicInfo, String> {
-    let (store_copy, active_secrets, saved_name) = {
+    let (store_copy, active_secrets, saved_name, active_changed) = {
         let mut store = state.modems.write().await;
+        let prev_active = store
+            .active_profile()
+            .map(|p| (p.id.clone(), p.driver, p.host.clone()));
         let saved = store.upsert_profile(profile, set_active)?;
-        (store.clone(), store.effective_active_secrets(), saved.name)
+        let next_active = store
+            .active_profile()
+            .map(|p| (p.id.clone(), p.driver, p.host.clone()));
+        (
+            store.clone(),
+            store.effective_active_secrets(),
+            saved.name,
+            prev_active != next_active,
+        )
     };
     let paths = state.paths.clone();
     let to_save = store_copy.clone();
@@ -1105,17 +1193,20 @@ async fn save_modem_profile(
         .map_err(|e| e.to_string())??;
 
     *state.secrets.write().await = active_secrets.clone();
-    state.ubus.invalidate().await;
-    state.cached.lock().await.refresh_epoch += 1;
-    state.cached.lock().await.has_state = false;
-
-    if active_secrets.modem_proxy.is_empty() {
-        let mut s = state.settings.write().await;
-        if s.with_proxy {
-            s.with_proxy = false;
-            let s_copy = s.clone();
-            let p_copy = state.paths.clone();
-            let _ = tokio::task::spawn_blocking(move || s_copy.save(&p_copy)).await;
+    if active_changed {
+        reset_active_modem_runtime(&app, state.inner(), &active_secrets).await;
+    } else {
+        state.ubus.invalidate().await;
+        state.cached.lock().await.refresh_epoch += 1;
+        state.cached.lock().await.has_state = false;
+        if active_secrets.modem_proxy.is_empty() {
+            let mut s = state.settings.write().await;
+            if s.with_proxy {
+                s.with_proxy = false;
+                let s_copy = s.clone();
+                let p_copy = state.paths.clone();
+                let _ = tokio::task::spawn_blocking(move || s_copy.save(&p_copy)).await;
+            }
         }
     }
 
@@ -1138,10 +1229,11 @@ async fn delete_modem_profile(
     state: State<'_, Arc<AppState>>,
     profile_id: String,
 ) -> Result<SecretsPublicInfo, String> {
-    let (store_copy, active_secrets, removed) = {
+    let (store_copy, active_secrets, removed, deleted_was_active) = {
         let mut store = state.modems.write().await;
+        let was_active = store.active_profile_id.as_deref() == Some(profile_id.as_str());
         let rem = store.delete_profile(&profile_id);
-        (store.clone(), store.effective_active_secrets(), rem)
+        (store.clone(), store.effective_active_secrets(), rem, rem && was_active)
     };
     if removed {
         let paths = state.paths.clone();
@@ -1150,15 +1242,17 @@ async fn delete_modem_profile(
             .await
             .map_err(|e| e.to_string())??;
         *state.secrets.write().await = active_secrets.clone();
-        state.ubus.invalidate().await;
-        state.cached.lock().await.refresh_epoch += 1;
-        state.cached.lock().await.has_state = false;
+        if deleted_was_active {
+            reset_active_modem_runtime(&app, state.inner(), &active_secrets).await;
+        }
         emit_log(&app, state.inner(), "Deleted saved modem profile.");
-        let app2 = app.clone();
-        let st2 = state.inner().clone();
-        tokio::spawn(async move {
-            perform_refresh(app2, st2, true).await;
-        });
+        if deleted_was_active {
+            let app2 = app.clone();
+            let st2 = state.inner().clone();
+            tokio::spawn(async move {
+                perform_refresh(app2, st2, true).await;
+            });
+        }
     }
     Ok(SecretsPublicInfo::from_store(&store_copy, &active_secrets, &state.paths))
 }
@@ -1184,9 +1278,7 @@ async fn set_active_modem_profile(
         .await
         .map_err(|e| e.to_string())??;
     *state.secrets.write().await = active_secrets.clone();
-    state.ubus.invalidate().await;
-    state.cached.lock().await.refresh_epoch += 1;
-    state.cached.lock().await.has_state = false;
+    reset_active_modem_runtime(&app, state.inner(), &active_secrets).await;
     emit_log(&app, state.inner(), format!("Switched active modem to '{name}'."));
     let app2 = app.clone();
     let st2 = state.inner().clone();
@@ -2546,7 +2638,17 @@ fn setup_tray(app: &AppHandle, st: Arc<AppState>) -> tauri::Result<()> {
                 }
                 "webui" => {
                     tauri::async_runtime::spawn(async move {
-                        let ip = st_c.ubus.modem_ip().await;
+                        let active_host = st_c
+                            .modems
+                            .read()
+                            .await
+                            .active_profile()
+                            .map(|p| p.host.clone());
+                        let ip = if let Some(h) = active_host {
+                            h
+                        } else {
+                            network::resolve_gateway_ip(None).await
+                        };
                         let _ = app_c.opener().open_url(format!("https://{ip}"), None::<&str>);
                     });
                 }
@@ -3176,6 +3278,132 @@ wlo1\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
         assert!(!report.contains("SecretPass123"));
         assert!(!report.contains("e8:78:29:10:02:89"));
         assert!(!report.contains("aa:bb:cc:dd:ee:ff"));
+
+        // IPv6 redaction must cover compressed/mapped/link-local forms while preserving ISO timestamps
+        let mixed = "2026-12-27T23:59:44 | ::1 | fe80::1%eth0 | 2001:db8::1 | 2001:0db8:85a3:0000:0000:8a2e:0370:7334 | ::ffff:192.0.2.1";
+        let scrubbed = diagnostics::redact_sensitive_text(mixed, &[]);
+        assert!(scrubbed.contains("2026-12-27T23:59:44"), "timestamp falsely redacted: {scrubbed}");
+        assert!(!scrubbed.contains("::1"), "loopback IPv6 leaked: {scrubbed}");
+        assert!(!scrubbed.contains("fe80::1"), "link-local IPv6 leaked: {scrubbed}");
+        assert!(!scrubbed.contains("2001:db8::1"), "compressed IPv6 leaked: {scrubbed}");
+        assert!(!scrubbed.contains("8a2e:0370:7334"), "full IPv6 leaked: {scrubbed}");
+        assert!(!scrubbed.contains("192.0.2.1"), "mapped IPv4-in-IPv6 leaked: {scrubbed}");
+
+        // Short 2-char secrets must not mangle Markdown boilerplate labels ("ms", "DL", "on", "5G")
+        let report_short = diagnostics::build_shareable_report(diagnostics::ShareableReportInput {
+            app_version: "1.0.0",
+            os_name: "Windows",
+            link_type: "wifi",
+            link_speed: "72 Mbps",
+            latest_wifi: None,
+            latest_bench: Some(&json!({
+                "dl_mbps": 40.0,
+                "ul_mbps": 10.0,
+                "bloat_grade": "A",
+                "gw_avg_ms": 2.0,
+                "cf_idle_avg_ms": 35.0,
+                "cf_idle_loss_pct": 0.0,
+                "dl_bloat_ms": 12,
+                "ul_bloat_ms": 14,
+            })),
+            incidents: &[],
+            sensitive_strings: &["ms", "DL", "on", "5G"],
+        });
+        assert!(report_short.contains("DL 40"), "boilerplate corrupted: {report_short}");
+        assert!(report_short.contains("ms / Internet"), "units corrupted: {report_short}");
+    }
+
+    #[test]
+    fn sustained_lag_spike_does_not_poison_baseline_and_ids_are_unique() {
+        let mut mon = monitor::LagMonitorState::default();
+        for i in 0..8 {
+            mon.push_sample(monitor::MonitorSample {
+                timestamp: format!("2026-12-27T12:00:{i:02}"),
+                gw_ms: Some(2),
+                wan_ms: Some(30),
+                wifi_connected: true,
+                rssi_dbm: Some(-60),
+            });
+        }
+        assert_eq!(mon.baseline_wan_ms(), Some(30.0));
+        // 12 consecutive 300ms spike samples must NOT raise baseline or prematurely close spike
+        for i in 0..12 {
+            let emitted = mon.push_sample(monitor::MonitorSample {
+                timestamp: format!("2026-12-27T12:01:{i:02}"),
+                gw_ms: Some(2),
+                wan_ms: Some(300),
+                wifi_connected: true,
+                rssi_dbm: Some(-60),
+            });
+            assert!(emitted.is_empty(), "spike falsely ended at sample {i}");
+        }
+        assert_eq!(mon.baseline_wan_ms(), Some(30.0));
+        let inc_a = mon.push_sample(monitor::MonitorSample {
+            timestamp: "2026-12-27T12:02:00".into(),
+            gw_ms: Some(2),
+            wan_ms: Some(31),
+            wifi_connected: true,
+            rssi_dbm: Some(-60),
+        });
+        assert_eq!(inc_a.len(), 1);
+        assert_eq!(inc_a[0].duration_s, 24);
+        assert_eq!(inc_a[0].baseline_ms, Some(30.0));
+
+        // Second incident gets distinct timestamped ID
+        mon.push_sample(monitor::MonitorSample {
+            timestamp: "2026-12-27T12:02:02".into(),
+            gw_ms: Some(2),
+            wan_ms: Some(250),
+            wifi_connected: true,
+            rssi_dbm: Some(-60),
+        });
+        mon.push_sample(monitor::MonitorSample {
+            timestamp: "2026-12-27T12:02:04".into(),
+            gw_ms: Some(2),
+            wan_ms: Some(260),
+            wifi_connected: true,
+            rssi_dbm: Some(-60),
+        });
+        let inc_b = mon.push_sample(monitor::MonitorSample {
+            timestamp: "2026-12-27T12:02:06".into(),
+            gw_ms: Some(2),
+            wan_ms: Some(30),
+            wifi_connected: true,
+            rssi_dbm: Some(-60),
+        });
+        assert_eq!(inc_b.len(), 1);
+        assert_ne!(inc_a[0].id, inc_b[0].id);
+        assert!(inc_a[0].id.split('_').count() == 3);
+    }
+
+    #[test]
+    fn test_password_reuse_requires_matching_host() {
+        let mut store = config::ModemsStore::default();
+        store.profiles.push(config::ModemProfile {
+            id: "home".into(),
+            name: "Home".into(),
+            driver: config::ModemDriverKind::JointellyMt6890,
+            host: "192.168.70.1".into(),
+            username: "Admin".into(),
+            password: "saved_secret".into(),
+            proxy_url: String::new(),
+            enabled: true,
+        });
+        store.active_profile_id = Some("home".into());
+        let active = store.effective_active_secrets();
+
+        assert_eq!(
+            resolve_test_password(None, &store, &active, Some("home"), "192.168.70.1").unwrap(),
+            "saved_secret"
+        );
+        assert!(
+            resolve_test_password(None, &store, &active, Some("home"), "10.0.0.99").is_err(),
+            "must refuse reusing stored password for a changed host"
+        );
+        assert_eq!(
+            resolve_test_password(Some("new_pw".into()), &store, &active, Some("home"), "10.0.0.99").unwrap(),
+            "new_pw"
+        );
     }
 
     #[test]

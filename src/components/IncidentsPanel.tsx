@@ -92,20 +92,37 @@ export function IncidentsPanel({ incidents, onClear }: Props) {
                   </span>
                 </div>
 
-                <div dir="ltr" className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono-num text-[11px] text-[var(--text-secondary)]">
-                  <span>{t("incDuration")}: <strong>{inc.duration_s}s</strong></span>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-[var(--text-secondary)]">
+                  <span>
+                    {t("incDuration")}:{" "}
+                    <bdi dir="ltr" className="font-mono-num">
+                      <strong>{inc.duration_s}s</strong>
+                    </bdi>
+                  </span>
                   {inc.peak_ms != null && (
-                    <span>{t("incPeak")}: <strong className="text-[var(--text-warn)]">{inc.peak_ms} ms</strong></span>
+                    <span>
+                      {t("incPeak")}:{" "}
+                      <bdi dir="ltr" className="font-mono-num">
+                        <strong className="text-[var(--text-warn)]">{inc.peak_ms} ms</strong>
+                      </bdi>
+                    </span>
                   )}
                   {inc.baseline_ms != null && (
-                    <span className="text-[var(--text-dim)]">{t("incBaseline")}: {inc.baseline_ms.toFixed(0)} ms</span>
+                    <span className="text-[var(--text-dim)]">
+                      {t("incBaseline")}:{" "}
+                      <bdi dir="ltr" className="font-mono-num">
+                        {inc.baseline_ms.toFixed(0)} ms
+                      </bdi>
+                    </span>
                   )}
                   {inc.rssi_delta_db != null && (
                     <span>
                       {t("incRssiDelta")}:{" "}
-                      <strong className={inc.rssi_delta_db <= -8 ? "text-[var(--text-danger)]" : ""}>
-                        {inc.rssi_delta_db >= 0 ? "+" : ""}{inc.rssi_delta_db} dB
-                      </strong>
+                      <bdi dir="ltr" className="font-mono-num">
+                        <strong className={inc.rssi_delta_db <= -8 ? "text-[var(--text-danger)]" : ""}>
+                          {inc.rssi_delta_db >= 0 ? "+" : ""}{inc.rssi_delta_db} dB
+                        </strong>
+                      </bdi>
                     </span>
                   )}
                 </div>

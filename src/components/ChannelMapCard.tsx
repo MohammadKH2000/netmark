@@ -200,9 +200,10 @@ function BandChart({
 
 export function ChannelMapCard({ data, connected, scanning, onRescan }: Props) {
   const { t } = useI18n();
-  const [bandView, setBandView] = useState<"2g" | "5g">(
-    data?.current_band?.includes("5") ? "5g" : "2g",
-  );
+  const [pickedBand, setPickedBand] = useState<"2g" | "5g" | null>(null);
+  const autoBand: "2g" | "5g" = data?.current_band?.includes("5") ? "5g" : "2g";
+  const bandView = pickedBand ?? autoBand;
+  const setBandView = (b: "2g" | "5g") => setPickedBand(b);
 
   const recommended = bandView === "2g" ? data?.recommended_2g ?? [] : data?.recommended_5g ?? [];
 

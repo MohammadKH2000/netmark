@@ -5,10 +5,12 @@ use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 const MAX_RING_SAMPLES: usize = 120;
 const MAX_STORED_INCIDENTS: usize = 500;
 static INCIDENT_SEQ: AtomicU64 = AtomicU64::new(1);
+static INCIDENTS_FILE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LagIncident {
@@ -38,6 +40,8 @@ pub struct MonitorSample {
 #[derive(Debug, Default)]
 pub struct LagMonitorState {
     samples: VecDeque<MonitorSample>,
+    /// Healthy WAN RTT samples only, so prolonged spikes cannot poison the rolling baseline.
+    baseline_samples: VecDeque<u32>,
     was_wifi_connected: Option<bool>,
     drop_streak: u32,
     drop_gw_failed: bool,
@@ -68,9 +72,9 @@ impl LagMonitorState {
         }
     }
 
-    /// Rolling median of healthy WAN RTT samples (excluding the latest streak).
+    /// Rolling median of healthy WAN RTT samples (excluding active drop/spike streaks).
     pub fn baseline_wan_ms(&self) -> Option<f64> {
-        let mut vals: Vec<u32> = self.samples.iter().filter_map(|s| s.wan_ms).collect();
+        let mut vals: Vec<u32> = self.baseline_samples.iter().copied().collect();
         if vals.len() < 4 {
             return None;
         }
@@ -109,13 +113,17 @@ impl LagMonitorState {
         rssi_dbm: Option<i32>,
         start_rssi: Option<i32>,
     ) -> LagIncident {
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
         let seq = INCIDENT_SEQ.fetch_add(1, Ordering::Relaxed);
         let rssi_delta_db = match (start_rssi, rssi_dbm) {
             (Some(s), Some(c)) => Some(c - s),
             _ => None,
         };
         LagIncident {
-            id: format!("inc_{seq}"),
+            id: format!("inc_{ts_ms:x}_{seq}"),
             timestamp: ts,
             kind: kind.to_string(),
             cause,
@@ -245,6 +253,17 @@ impl LagMonitorState {
             }
         }
 
+        // Track only non-anomalous WAN RTTs in the baseline ring so sustained spikes stay detected.
+        if let Some(wan_rtt) = sample.wan_ms {
+            let is_anomalous = baseline.is_some() && (wan_rtt as f64) >= spike_threshold;
+            if !is_anomalous && self.drop_streak == 0 {
+                if self.baseline_samples.len() >= MAX_RING_SAMPLES {
+                    self.baseline_samples.pop_front();
+                }
+                self.baseline_samples.push_back(wan_rtt);
+            }
+        }
+
         if self.samples.len() >= MAX_RING_SAMPLES {
             self.samples.pop_front();
         }
@@ -258,7 +277,7 @@ impl LagMonitorState {
     }
 }
 
-pub fn load_incidents(paths: &AppPaths) -> Vec<LagIncident> {
+fn load_incidents_unlocked(paths: &AppPaths) -> Vec<LagIncident> {
     let Ok(f) = fs::File::open(&paths.incidents_jsonl) else {
         return Vec::new();
     };
@@ -279,7 +298,13 @@ pub fn load_incidents(paths: &AppPaths) -> Vec<LagIncident> {
     out
 }
 
+pub fn load_incidents(paths: &AppPaths) -> Vec<LagIncident> {
+    let _guard = INCIDENTS_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_incidents_unlocked(paths)
+}
+
 pub fn append_incident(paths: &AppPaths, inc: &LagIncident) {
+    let _guard = INCIDENTS_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = paths.incidents_jsonl.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -288,7 +313,7 @@ pub fn append_incident(paths: &AppPaths, inc: &LagIncident) {
         existing_count = BufReader::new(f).lines().count();
     }
     if existing_count >= MAX_STORED_INCIDENTS + 50 {
-        let mut items = load_incidents(paths);
+        let mut items = load_incidents_unlocked(paths);
         items.push(inc.clone());
         if items.len() > MAX_STORED_INCIDENTS {
             let drain = items.len() - MAX_STORED_INCIDENTS;
@@ -314,6 +339,7 @@ pub fn append_incident(paths: &AppPaths, inc: &LagIncident) {
 }
 
 pub fn clear_incidents(paths: &AppPaths) -> Result<(), String> {
+    let _guard = INCIDENTS_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if paths.incidents_jsonl.exists() {
         fs::remove_file(&paths.incidents_jsonl).map_err(|e| e.to_string())?;
     }

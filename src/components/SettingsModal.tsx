@@ -152,6 +152,7 @@ export function SettingsModal({
   const startAddProfile = () => {
     setErr(null);
     setTestRes(null);
+    setConfirmDeleteId(null);
     setEditingId("new");
     setMName("");
     setMDriver("jointelly_mt6890");
@@ -166,6 +167,7 @@ export function SettingsModal({
   const startEditProfile = (p: ModemProfilePublic) => {
     setErr(null);
     setTestRes(null);
+    setConfirmDeleteId(null);
     setEditingId(p.id);
     setMName(p.name);
     setMDriver(p.driver);
@@ -220,10 +222,11 @@ export function SettingsModal({
     setMSaving(true);
     try {
       const isNew = editingId === "new";
+      const fallbackName = driverOptions.find((d) => d.kind === mDriver)?.label ?? "Modem";
       await onSaveProfile(
         {
           id: isNew ? null : editingId,
-          name: mName.trim() || "Modem",
+          name: mName.trim() || fallbackName,
           driver: mDriver,
           host: mHost.trim(),
           username: mUser.trim(),
@@ -556,7 +559,19 @@ export function SettingsModal({
 
             {/* Add / Edit Modem inline form */}
             {editingId !== null && (
-              <div className="flex flex-col gap-2.5 rounded-lg border border-[#388bfd]/35 bg-[var(--bg-inset)] p-3">
+              <div
+                onKeyDown={(e) => {
+                  // Prevent Enter inside the inline modem editor from submitting the outer Settings form.
+                  if (e.key === "Enter" && e.target instanceof HTMLInputElement) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (!mSaving && mHost.trim()) {
+                      void handleSaveProfileClick();
+                    }
+                  }
+                }}
+                className="flex flex-col gap-2.5 rounded-lg border border-[#388bfd]/35 bg-[var(--bg-inset)] p-3"
+              >
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-semibold text-[var(--text-strong)]">
                     {editingId === "new" ? t("addModem") : t("editModem")}

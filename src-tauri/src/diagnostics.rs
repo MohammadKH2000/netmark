@@ -451,8 +451,8 @@ pub fn evaluate_bench_verdicts(
 pub fn redact_sensitive_text(input: &str, extra_secrets: &[&str]) -> String {
     static RE_URL_AUTH: OnceLock<Regex> = OnceLock::new();
     static RE_MAC: OnceLock<Regex> = OnceLock::new();
-    static RE_IPV4: OnceLock<Regex> = OnceLock::new();
     static RE_IPV6: OnceLock<Regex> = OnceLock::new();
+    static RE_IPV4: OnceLock<Regex> = OnceLock::new();
 
     let mut out = input.to_string();
     for secret in extra_secrets {
@@ -472,17 +472,22 @@ pub fn redact_sensitive_text(input: &str, extra_secrets: &[&str]) -> String {
     });
     out = re_mac.replace_all(&out, "[redacted-mac]").into_owned();
 
-    // Preserve well-known public test targets (1.1.1.1 / 8.8.8.8) only?
-    // No: strip ALL IPv4 addresses strictly so reports never leak any user/ISP/router IP.
+    // Run IPv6 BEFORE IPv4 so IPv4-mapped IPv6 addresses (e.g. ::ffff:192.0.2.1)
+    // collapse cleanly to [redacted-ipv6]. Requires either 8 colon-groups or `::`
+    // so ISO timestamps like 23:59:44 are never falsely redacted.
+    let re_v6 = RE_IPV6.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,6}:(?:\d{1,3}\.){3}\d{1,3}|::(?:[0-9a-f]{1,4}:){0,5}(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9a-f]{1,4}:){1,6}(?::[0-9a-f]{1,4}){1,6}|(?:[0-9a-f]{1,4}:){1,7}:|::(?:[0-9a-f]{1,4}:){0,6}[0-9a-f]{1,4})(?:%[0-9a-z_.-]+)?",
+        )
+        .expect("valid regex")
+    });
+    out = re_v6.replace_all(&out, "[redacted-ipv6]").into_owned();
+
+    // Strip ALL IPv4 addresses strictly so reports never leak any user/ISP/router IP.
     let re_v4 = RE_IPV4.get_or_init(|| {
         Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b").expect("valid regex")
     });
     out = re_v4.replace_all(&out, "[redacted-ip]").into_owned();
-
-    let re_v6 = RE_IPV6.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}\b").expect("valid regex")
-    });
-    out = re_v6.replace_all(&out, "[redacted-ipv6]").into_owned();
 
     out
 }
@@ -509,16 +514,19 @@ fn fmt_val(v: Option<&Value>, suffix: &str) -> String {
 /// Build a concise, privacy-safe Markdown diagnostic summary safe to paste into
 /// support threads or GitHub issues (strips all IPs, MACs, SSIDs, usernames, passwords).
 pub fn build_shareable_report(input: ShareableReportInput<'_>) -> String {
+    let clean = |s: String| redact_sensitive_text(&s, input.sensitive_strings);
+    let clean_val = |v: Option<&Value>, suffix: &str| clean(fmt_val(v, suffix));
+
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!("### NetMark v{} Diagnostic Report", input.app_version));
     lines.push(format!(
         "- **OS:** {} · **Link:** {}{}",
-        input.os_name,
-        if input.link_type.is_empty() { "unknown" } else { input.link_type },
+        clean(input.os_name.to_string()),
+        clean(if input.link_type.is_empty() { "unknown" } else { input.link_type }.to_string()),
         if input.link_speed.is_empty() {
             String::new()
         } else {
-            format!(" ({})", input.link_speed)
+            format!(" ({})", clean(input.link_speed.to_string()))
         }
     ));
 
@@ -527,22 +535,22 @@ pub fn build_shareable_report(input: ShareableReportInput<'_>) -> String {
         lines.push("**Latest Wi-Fi Check**".to_string());
         lines.push(format!(
             "- Channel: {} · Signal: {} · Rates (RX/TX): {}/{} Mbps",
-            fmt_val(wf.get("wifi_channel"), ""),
-            fmt_val(wf.get("wifi_pc_rssi_dbm"), " dBm"),
-            fmt_val(wf.get("wifi_rx_mbps"), ""),
-            fmt_val(wf.get("wifi_tx_mbps"), ""),
+            clean_val(wf.get("wifi_channel"), ""),
+            clean_val(wf.get("wifi_pc_rssi_dbm"), " dBm"),
+            clean_val(wf.get("wifi_rx_mbps"), ""),
+            clean_val(wf.get("wifi_tx_mbps"), ""),
         ));
         lines.push(format!(
             "- Local Hop Ping: {} ms avg (jitter {} ms, loss {}%) · 24h Drops: {}",
-            fmt_val(wf.get("gw_avg_ms"), ""),
-            fmt_val(wf.get("gw_jitter_ms"), ""),
-            fmt_val(wf.get("gw_loss_pct"), ""),
-            fmt_val(wf.get("wifi_disc_24h"), ""),
+            clean_val(wf.get("gw_avg_ms"), ""),
+            clean_val(wf.get("gw_jitter_ms"), ""),
+            clean_val(wf.get("gw_loss_pct"), ""),
+            clean_val(wf.get("wifi_disc_24h"), ""),
         ));
         if wf.get("wifi_util_pct").is_some_and(|v| !v.is_null()) {
             lines.push(format!(
                 "- Channel Utilization: {}",
-                fmt_val(wf.get("wifi_util_pct"), "%")
+                clean_val(wf.get("wifi_util_pct"), "%")
             ));
         }
     }
@@ -552,20 +560,20 @@ pub fn build_shareable_report(input: ShareableReportInput<'_>) -> String {
         lines.push("**Latest Quick Benchmark**".to_string());
         lines.push(format!(
             "- Throughput: DL {} Mbps / UL {} Mbps · Bufferbloat Grade: {}",
-            fmt_val(b.get("dl_mbps"), ""),
-            fmt_val(b.get("ul_mbps"), ""),
-            fmt_val(b.get("bloat_grade"), ""),
+            clean_val(b.get("dl_mbps"), ""),
+            clean_val(b.get("ul_mbps"), ""),
+            clean_val(b.get("bloat_grade"), ""),
         ));
         lines.push(format!(
             "- Idle Ping: Local {} ms / Internet {} ms ({}% loss)",
-            fmt_val(b.get("gw_avg_ms"), ""),
-            fmt_val(b.get("cf_idle_avg_ms"), ""),
-            fmt_val(b.get("cf_idle_loss_pct"), ""),
+            clean_val(b.get("gw_avg_ms"), ""),
+            clean_val(b.get("cf_idle_avg_ms"), ""),
+            clean_val(b.get("cf_idle_loss_pct"), ""),
         ));
         lines.push(format!(
             "- Under Load Delta: DL +{} ms / UL +{} ms",
-            fmt_val(b.get("dl_bloat_ms"), ""),
-            fmt_val(b.get("ul_bloat_ms"), ""),
+            clean_val(b.get("dl_bloat_ms"), ""),
+            clean_val(b.get("ul_bloat_ms"), ""),
         ));
     }
 
@@ -590,6 +598,14 @@ pub fn build_shareable_report(input: ShareableReportInput<'_>) -> String {
     lines.push(String::new());
     lines.push("_Generated by NetMark (IPs, MACs, Wi-Fi names, and credentials automatically removed)_".to_string());
 
+    // Final defense-in-depth pass: always strip URLs/MACs/IPv4/IPv6 and longer secrets
+    // without letting 2–3 char secrets (e.g. "ms", "on", "5G") mangle boilerplate labels.
+    let long_secrets: Vec<&str> = input
+        .sensitive_strings
+        .iter()
+        .copied()
+        .filter(|s| s.trim().chars().count() >= 4)
+        .collect();
     let raw = lines.join("\n");
-    redact_sensitive_text(&raw, input.sensitive_strings)
+    redact_sensitive_text(&raw, &long_secrets)
 }
